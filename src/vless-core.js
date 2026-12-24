@@ -1377,6 +1377,8 @@ function markRecentBlockedDirectHost(host) {
   recentBlockedDirectHosts.set(key, Date.now() + BLOCKED_HOST_TTL_MS);
 }
 
+const DOH_NEGATIVE_CACHE_TTL_MS = 15000;
+
 async function resolveHostnameIps(host, dohUrls = DEFAULT_DOH_URLS, timeoutMs = 1200) {
   if (!host || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(':')) return [];
   const key = host.toLowerCase();
@@ -1384,31 +1386,44 @@ async function resolveHostnameIps(host, dohUrls = DEFAULT_DOH_URLS, timeoutMs = 
   if (cached && cached.expiresAt > Date.now()) {
     return cached.ips;
   }
-  for (const dohUrl of dohUrls) {
-    try {
-      const url = new URL(dohUrl);
-      url.searchParams.set('name', host);
-      url.searchParams.set('type', 'A');
-      const res = await fetch(url.toString(), {
-        headers: { accept: 'application/dns-json' },
-        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined,
-      });
-      if (!res.ok) continue;
-      const data = await res.json();
-      const ips = Array.isArray(data.Answer)
-        ? data.Answer.filter((a) => a.type === 1 && typeof a.data === 'string' && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(a.data))
-            .map((a) => a.data)
-            .slice(0, 4)
-        : [];
-      if (ips.length) {
-        dohHostCache.set(key, { ips, expiresAt: Date.now() + DOH_CACHE_TTL_MS });
-        return ips;
-      }
-    } catch {
-      // try next DoH
+  const urls = Array.isArray(dohUrls) ? dohUrls.filter(Boolean) : [];
+  if (!urls.length) return [];
+
+  const queryOne = async (dohUrl) => {
+    const url = new URL(dohUrl);
+    url.searchParams.set('name', host);
+    url.searchParams.set('type', 'A');
+    const res = await fetch(url.toString(), {
+      headers: { accept: 'application/dns-json' },
+      signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined,
+    });
+    if (!res.ok) throw new Error(`DoH HTTP ${res.status}`);
+    const data = await res.json();
+    const ips = Array.isArray(data.Answer)
+      ? data.Answer.filter((a) => a.type === 1 && typeof a.data === 'string' && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(a.data))
+          .map((a) => a.data)
+          .slice(0, 4)
+      : [];
+    if (!ips.length) throw new Error('No A records');
+    return ips;
+  };
+
+  try {
+    const ips = await Promise.any(urls.map((u) => queryOne(u)));
+    if (dohHostCache.size >= 256) {
+      const firstKey = dohHostCache.keys().next().value;
+      if (firstKey) dohHostCache.delete(firstKey);
     }
+    dohHostCache.set(key, { ips, expiresAt: Date.now() + DOH_CACHE_TTL_MS });
+    return ips;
+  } catch {
+    if (dohHostCache.size >= 256) {
+      const firstKey = dohHostCache.keys().next().value;
+      if (firstKey) dohHostCache.delete(firstKey);
+    }
+    dohHostCache.set(key, { ips: [], expiresAt: Date.now() + DOH_NEGATIVE_CACHE_TTL_MS });
+    return [];
   }
-  return [];
 }
 
 function normalizeAvoidRegionSet(avoidRegions) {
@@ -1581,7 +1596,7 @@ export async function createResilientTcpBridge({
     Array.isArray(dohUrls) &&
     dohUrls.length > 0
   ) {
-    const resolvedIps = await resolveHostnameIps(targetHost, dohUrls, 380);
+    const resolvedIps = await resolveHostnameIps(targetHost, dohUrls, 300);
     if (resolvedIps.some((ip) => isCloudflareIp(ip))) {
       markRecentBlockedDirectHost(targetHost);
       plan = buildDialPlan(dialArgs);
@@ -1709,7 +1724,7 @@ export async function createResilientTcpBridge({
     const cacheKey = `${candidate.host.toLowerCase()}:${candidate.port}`;
     if (expandedProxyHosts.has(cacheKey)) return;
     expandedProxyHosts.add(cacheKey);
-    const ips = await resolveHostnameIps(candidate.host, dohUrls, 600);
+    const ips = await resolveHostnameIps(candidate.host, dohUrls, 450);
     if (!ips.length) return;
     const maxExpand = candidateIndex < plan.length ? 2 : 4;
     const extra = ips
@@ -1736,11 +1751,11 @@ export async function createResilientTcpBridge({
       const isNonCfDirect = !preferProxyOverCfIp && candidate.kind === 'direct';
       const hasMore = candidateIndex < plan.length;
       const stepDialTimeoutMs = hasMore
-        ? (isNonCfDirect ? Math.min(dialTimeoutMs, 2800) : Math.min(dialTimeoutMs, 2400))
+        ? (isNonCfDirect ? Math.min(dialTimeoutMs, 2200) : Math.min(dialTimeoutMs, 1800))
         : dialTimeoutMs;
       const stepFirstByteTimeoutMs =
         hasMore && firstByteTimeoutMs > 0
-          ? (isNonCfDirect ? Math.min(firstByteTimeoutMs, 2600) : Math.min(firstByteTimeoutMs, 2200))
+          ? (isNonCfDirect ? Math.min(firstByteTimeoutMs, 2200) : Math.min(firstByteTimeoutMs, 1800))
           : firstByteTimeoutMs;
 
       let dialed;

@@ -2,65 +2,27 @@
 // Password may be stored in (priority order): D1 database -> KV namespace -> env var.
 // The session token is an HMAC-signed value stored in an HttpOnly cookie.
 
+import { storageGet, storagePut } from './storage.js';
+
 const COOKIE_NAME = 'bjh_session';
 
 /**
- * Resolve the effective admin password from D1, KV, then env.
+ * Resolve the effective admin password from D1, KV, Upstash Redis REST, External REST KV, R2/BUCKET, then env.
  * @param {Record<string, any>} env
  */
 export async function resolvePassword(env) {
-  // D1: expects a table `settings(key TEXT PRIMARY KEY, value TEXT)`.
-  if (env.DB && typeof env.DB.prepare === 'function') {
-    try {
-      const row = await env.DB.prepare('SELECT value FROM settings WHERE key = ?')
-        .bind('password')
-        .first();
-      if (row && row.value) return String(row.value);
-    } catch {
-      // table may not exist yet; fall through to other sources
-    }
-  }
-  // KV: key `password`.
-  if (env.KV && typeof env.KV.get === 'function') {
-    try {
-      const v = await env.KV.get('password');
-      if (v) return v;
-    } catch {
-      /* ignore */
-    }
-  }
+  const stored = await storageGet(env, 'password');
+  if (stored.found && stored.value) return stored.value;
   return env.PASSWORD || '';
 }
 
 /**
- * Persist a new password to D1 (preferred) or KV if available.
+ * Persist a new password to the highest-priority bound/external storage backend.
  * Returns the storage backend used, or null if only env is available.
  */
 export async function savePassword(env, password) {
-  if (env.DB && typeof env.DB.prepare === 'function') {
-    try {
-      await env.DB.prepare(
-        'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)',
-      ).run();
-      await env.DB.prepare(
-        'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
-      )
-        .bind('password', password)
-        .run();
-      return 'D1';
-    } catch {
-      /* fall through */
-    }
-  }
-  if (env.KV && typeof env.KV.put === 'function') {
-    try {
-      await env.KV.put('password', password);
-      return 'KV';
-    } catch {
-      /* fall through */
-    }
-  }
-  return null;
+  const result = await storagePut(env, 'password', password);
+  return result.backend || null;
 }
 
 async function hmac(secret, data) {
@@ -115,6 +77,9 @@ const LOGIN_WINDOW_MS = 10 * 60 * 1000;
 export function getClientIp(request) {
   return (
     request.headers.get('cf-connecting-ip') ||
+    request.headers.get('eo-connecting-ip') ||
+    request.headers.get('ali-cdn-real-ip') ||
+    request.headers.get('x-real-ip') ||
     (request.headers.get('x-forwarded-for') || '').split(',')[0].trim() ||
     'unknown'
   );

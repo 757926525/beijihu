@@ -20,15 +20,16 @@
 ### 2. 单独说明：是否需要绑定 KV / 数据库？与 UUID 是什么关系？
 
 - **`UUID` 是身份鉴权密钥（Secret 环境变量）**：**必须配置**，用于代理客户端与订阅路径验证。
-- **`KV` / `D1 数据库 (DB)` 是持久化存储（推荐但非强制）**：
-  - **不绑定 KV / D1 时**：代理转发、10 个优选 IP、环境变量预设（`EXIT_US` 等、`WARP_REGION`、`WARP_AVOID_REGIONS`、`ENABLE_ECH`、`RANDOM_PREFERRED`）、以及浏览器本地 WireGuard 历史缓存均可直接使用。
-  - **需要绑定 `KV` 或 `D1 数据库`（Docker 挂载 `/data` 卷）的场景**：
-    1. 在网页控制台 **「🌍 国家落地 IP 切换」** 在线保存/修改 12 国出口（供 VLESS / Shadowsocks 与 **WireGuard / 四款安卓客户端多国落地**共同调用）；
-    2. 在网页控制台永久保存 **ECH 开关**、**一键随机优选**、自定义 `DOMAIN` / `WS_PATH` / `PREFERRED_IPS` / `PROXYIP` 与腾讯云/阿里云 CDN；
-    3. 在网页控制台跨设备同步与永久保存 **WireGuard / 多客户端 JSON 历史记录** 与 **WARP 避开国家列表**；
-    4. 在线修改面板登录密码。
+- **`KV` / `D1 数据库 (DB)` / `R2 对象存储桶 (BUCKET)` / 外部 REST KV 是持久化存储（推荐但非强制）**：
+  - **接入 KV 对节点的作用**：保存的是**控制面数据**（面板登录密码、`PROXYIP`、12 国独立落地 IP、WARP 历史与 VPS WG 节点表），**不承载代理数据流量、不直接改变节点速度或延迟**；其核心价值是重启、更新部署或更换设备时配置不丢失，并支持在线修改密码。
+  - **免费数据库接入**：
+    1. **Cloudflare D1（原生免费 SQL）**：在 CF 控制台创建 D1 后绑定变量名 `DB`，程序自动创建 `settings` 表（读取优先级最高）。
+    2. **Upstash Redis REST（免费额度·跨平台通用）**：注册 Upstash 创建 Redis 数据库后，在 CF Pages、阿里云 ESA、Vercel 或 Docker 中配置 `UPSTASH_REDIS_REST_URL` 与 `UPSTASH_REDIS_REST_TOKEN` 即可跨云共享状态。
+  - **免费对象存储桶接入**：
+    - **Cloudflare R2（每月 10GB 免费、零出口流量费）**：创建 Bucket 后绑定变量名 `BUCKET`（或 `R2`），即可自动持久化并在面板 **「⚙️ 设置 → 多云存储中心」** 一键保存、查看与恢复云端 JSON 快照（快照**不含** `PASSWORD` / `UUID` / 外部存储 Token 等敏感密钥）。亦可搭配 Backblaze B2 / 阿里云 OSS 等存储导出的 JSON 备份文件。
+  - **自建外部 REST KV**：配置 `EXTERNAL_KV_URL` 与可选 `EXTERNAL_KV_TOKEN`（支持标准 `GET / PUT /:key`，已内置防内网/回环 SSRF 校验）。
 
-> 存储读取优先级：**D1 数据库 (`DB`) → KV / 磁盘 KV (`KV`) → 环境变量 (`PASSWORD` / `EXIT_*` / `PROXYIP`)**。
+> 存储读取优先级：**D1 数据库 (`DB`) → KV / 磁盘 KV (`KV`) → Upstash Redis REST → 外部 REST KV → R2 / 对象存储桶 (`R2`/`BUCKET`) → 环境变量 (`PASSWORD` / `EXIT_*` / `PROXYIP`)**。
 
 ---
 
@@ -43,8 +44,9 @@
 | **独立 VPS / Docker (+ Caddy / Nginx)** | ✅ **完全支持**（自动直连） | ✅ **完全支持 + 一键注册 VPS WireGuard 节点 + 原生 UDP Relay** | `/data/kv.json` 卷 | 原生 Node 20/22 (`server.mjs`)，无 CF 同网段限制、无需 `PROXYIP` |
 | **cloady.io / ClawCloud / Zeabur / Koyeb** | ✅ **完全支持**（自动直连 `direct`） | 支持 WSS；若宿主开放 UDP 则可一键注册 VPS WG | `/data/kv.json` (`0777`) | 跑完 GitHub Actions 工作流设为 Public 后直接粘贴镜像名 `ghcr.io/<owner>/<repo>:latest` 启动 |
 | **独角鲸平台等小型服务器 / 容器** | ✅ **完全支持**（自动直连 `direct`） | 支持 WSS（UDP 视供应商网络政策） | `./data/kv.json` | 零 Docker 编排跑 `npm start`，自动适配平台分配 `PORT` 与 `TLS_MODE` |
-| **Render / Railway / Fly.io** | ✅ **完全支持**（自动直连 `direct`） | 支持 WSS（UDP 视供应商网络政策） | 本地文件 / 挂载盘 | 仓库已内置 `render.yaml`、`railway.json`、`fly.toml`，一键导入即可运行 |
-| **Vercel (`vercel.json` + `api/index.js`)** | ❌ Serverless 不支持入站长连接 WS/TCP | ❌ **不适配**（无长连接 WS 与 UDP） | 环境变量 | 仅作为控制台、`/sub/<UUID>` 订阅网关与出站测速端；数据转发需配 Workers 或 VPS |
+| **Render / Railway / Fly.io** | ✅ **完全支持**（自动直连 `direct`） | 支持 WSS（UDP 视供应商网络政策） | 本地文件 / 挂载盘 / Upstash | 仓库已内置 `render.yaml`、`railway.json`、`fly.toml`，一键导入即可运行 |
+| **阿里云 ESA (`esa.jsonc` + `dist/esa.js`)** | ❌ ESA 边缘函数禁 `cloudflare:sockets` | ❌ 免费版默认不含 WebSocket 与 L4 转发 | Upstash Redis / 外部 REST KV | 已内置 `esa.jsonc` 彻底修复 `Both assets and function js file are not found`；适合做面板、订阅与存储中心 |
+| **Vercel (`vercel.json` + `api/index.js`)** | ❌ Serverless 不支持入站长连接 WS/TCP | ❌ **不适配**（无长连接 WS 与 UDP） | Upstash Redis / 外部 REST KV | 仅作为控制台、`/sub/<UUID>` 订阅网关与出站测速端；数据转发需配 Workers 或 VPS |
 
 ---
 
@@ -80,8 +82,18 @@ PASSWORD="替换为你的高强度密码"
   - 本地运行 `npm run package:pages` 生成 `beijihu-pages.zip`（含 `_worker.js`、`_routes.json` 与 `index.html`），上传到 Cloudflare Pages 即可。
 - **Cloudflare Pages 真连接必读排查（避免 `-1ms` / 测速超时）**：
   1. **绑定自定义域名（最关键）**：默认 `*.pages.dev` 域名在中国大陆普遍被 TLS SNI 阻断，即使配了优选 IP 也会在握手阶段被重置。请在 Pages **Custom domains** 绑定你自己的 Cloudflare 域名，并在面板「🇨🇳 大陆可用与真连接」填入 `DOMAIN` 后保存；同时在域名 Cloudflare 控制台将 **SSL/TLS 设为 `Full` 或 `Full (Strict)`**。
-  2. **套 CF 站点真连接自动绕行**：新版核心已内置 **6 组多区域 `PROXYIP` 容灾池 + 单实例健康记忆缓存 + CF IPv4/IPv6 与快速 DoH 识别**，遇到 `cp.cloudflare.com`、`chatgpt.com` 等套 CF 目标会自动优先走健康的 `PROXYIP` 穿透；若默认公共池拥堵，可在面板实测并填入自选 `PROXYIP`。
+  2. **套 CF 站点真连接自动绕行（已优化至极速竞速）**：新版核心已内置 **6 组多区域 `PROXYIP` 容灾池 + 单实例健康记忆缓存 + `Promise.any` 并行 DoH 竞速（含 15s 负缓存）+ 缩短故障转移超时（1.8s）+ 缓存 Trojan/SS 密钥派生以降低 CF 免费版 CPU 开销**，避免客户端测速超过 5 秒返回 `-1`；若默认公共池拥堵，可在面板实测并填入自选 `PROXYIP`。
   3. **禁用 Early Data 兼容严格网关**：若个别客户端（或公司/校园网关）拦截超大 `Sec-WebSocket-Protocol` 头，在面板勾选 **「关闭 Early Data (?ed=2560)」** 并重新导入订阅。
+
+### 方式 2.5：阿里云 ESA Pages / 边缘函数（修复 `Both assets and function js file are not found`）
+
+- 报错原因：阿里云 ESA 部署函数 + 静态资源项目时，需在仓库根目录存在 `esa.jsonc` 指定 `entry` 与 `assets.directory`，且边缘函数运行时不支持 `cloudflare:sockets`。
+- 本仓库已修复：
+  1. 新增根目录 **`esa.jsonc`**（`entry: "./dist/esa.js"`、`assets.directory: "./public"`、`buildCommand: "npm run build"`）；
+  2. 新增 **`src/esa.js`** 并通过 `npm run build` 打包为零外部依赖的 **`dist/esa.js`**（无 `cloudflare:sockets`、无 `node:*`）。
+- 若你在 ESA 控制台手动配置：安装命令填 `npm install --no-audit --no-fund`，构建命令填 `npm run build`，静态资源目录填 `./public`，函数入口填 `./dist/esa.js`。
+- 环境变量需填 `UUID` 与 `PASSWORD`（可选 `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` 实现持久化）。
+- *注意*：阿里云 ESA 边缘函数不支持原始 TCP 出站代理，免费套餐默认不含 WebSocket，建议用于托管管理面板、订阅中心与存储管理，实际代理隧道请配合 Cloudflare Workers/Pages 或 Docker/VPS。
 
 ### 方式 3：Docker / `cloady.io` / ClawCloud / Zeabur（支持 GitHub 工作流 + 一键粘贴镜像名 / Compose）
 
@@ -455,6 +467,22 @@ Docker 版运行 `server.mjs`，直接由你的 VPS 网卡发起 TCP/UDP 出站�
 3. **关键兼容性说明（为什么腾讯云/阿里云节点自动去掉 `?ed=2560`？）**：
    - Cloudflare 支持在 WebSocket 握手头 `Sec-WebSocket-Protocol` 携带 Early Data（`?ed=2560`），但**腾讯云 CDN / EdgeOne 与阿里云 CDN / ESA 的安全防护策略通常会把超大 base64 `Sec-WebSocket-Protocol` 判为畸形请求并直接阻断握手**。
    - 本项目在为 **腾讯云 CDN** 与 **阿里云 CDN** 生成 **VLESS / Shadowsocks** 链接及 `sing-box` / `Karing` / `NekoBox` / `v2rayNG` / `Clash` 配置时，会**自动移除 `?ed=2560` 与 `max_early_data` / `early_data_header_name`**，同时完整保留 `WebSocket + TLS 1.3 + alpn=http/1.1` 与各自对应的 `SNI / Host`，确保国内 CDN 节点 100% 握手成功建立有效真连接。
+
+### 3. CDN 在节点中的真正作用与源站协同检查清单
+CDN 并不是单纯“挂个域名”，在本项目中它承担以下 **4 项实质职责**：
+1. **分离接入地址 (`address`) 与回源域名 (`Host/SNI`)**：客户端连向低延迟的优选边缘节点 IP（`address`），但 TLS SNI 与 HTTP `Host` 头仍携带你的加速域名，确保 CDN 边缘精准回源到本服务。
+2. **隐藏源站真实 IP**：外部流量只接触 CDN 边缘节点，不直接暴露源站 VPS/容器公网 IP，降低直连扫描与单点暴露风险。
+3. **就近接入 POP 与运营商优选线路**：利用 `cf-ray` 等边缘 POP 就近调度和优选 IP，减少跨网绕路、丢包与握手超时。
+4. **协议、缓存与真实 IP 协同**：
+   - 源站对管理页 HTML、API JSON 与 `/sub/*` 订阅统一返回 `Cache-Control: no-store, no-cache, must-revalidate`、`CDN-Cache-Control: no-store`、`Pragma: no-cache` 与 `X-Accel-Buffering: no`，防止 CDN 误缓存登录态、鉴权 Cookie 或缓冲长连接；
+   - 服务端真实客户端 IP 提取（限流与诊断）已同时兼容 `CF-Connecting-IP`（Cloudflare）、`EO-Connecting-IP`（腾讯云 EdgeOne）、`Ali-CDN-Real-IP`（阿里云 CDN/ESA）、`X-Real-IP` 与 `X-Forwarded-For`；
+   - 若尚未填入 `TENCENT_CDN_DOMAIN` / `ALIYUN_CDN_DOMAIN`，节点会诚实标记为 `unconfigured-fallback`（仅回落默认域名，面板会给出黄色提示），**不会伪装成已命中对应 CDN**。
+
+**上线前 CDN 控制台检查清单**：
+- [ ] **开启 WebSocket 代理**（Cloudflare 默认开启；腾讯云 EdgeOne / 阿里云 DCDN·ESA 需手动确认开启）；
+- [ ] **回源协议设为 `HTTPS (443)` 且 TLS 模式设为 `Full` / `Full (Strict)`**，透传原始 `Host` 头；
+- [ ] **为 `/sub/*`、`/api/*`、`/login` 配置不缓存 / 绕过缓存规则**（与源站 `CDN-Cache-Control: no-store` 双保险）；
+- [ ] 登录面板后在 **「🇨🇳 大陆优选与 PROXYIP → 多 CDN 真连接代理生成」** 确认「实时 CDN 回源命中状态」显示为绿灯 `已命中 CDN`（并可见 `POP` 或追踪头）。
 
 ---
 

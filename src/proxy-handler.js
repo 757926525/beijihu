@@ -105,6 +105,29 @@ function selectSmartNonAvoidedExit(regionExits = {}, avoidRegions = []) {
   return '';
 }
 
+const trojanHashCache = new Map();
+const ssSpecsCache = new Map();
+
+function getCachedTrojanHashes(passwords) {
+  const key = passwords.join('\u0000');
+  const cached = trojanHashCache.get(key);
+  if (cached) return cached;
+  const hashes = [...new Set(passwords.filter(Boolean).map((pw) => sha224Hex(pw)))];
+  if (trojanHashCache.size >= 32) trojanHashCache.clear();
+  trojanHashCache.set(key, hashes);
+  return hashes;
+}
+
+function getCachedSsSpecs(passwords) {
+  const key = passwords.join('\u0000');
+  const cached = ssSpecsCache.get(key);
+  if (cached) return cached;
+  const specs = buildShadowsocksKeySpecs(passwords);
+  if (ssSpecsCache.size >= 32) ssSpecsCache.clear();
+  ssSpecsCache.set(key, specs);
+  return specs;
+}
+
 export function createProxyRuntime(connectFn, udpConnectFn = null) {
   async function probeRegionEgress({
     region = '',
@@ -188,13 +211,13 @@ export function createProxyRuntime(connectFn, udpConnectFn = null) {
       Array.isArray(baseOpts.trojanPasswords) && baseOpts.trojanPasswords.length
         ? baseOpts.trojanPasswords
         : [expectedUUID].filter(Boolean);
-    const expectedTrojanHashes = [...new Set(trojanPasswords.filter(Boolean).map((pw) => sha224Hex(pw)))];
+    const expectedTrojanHashes = getCachedTrojanHashes(trojanPasswords);
 
     const ssPasswords =
       Array.isArray(baseOpts.ssPasswords) && baseOpts.ssPasswords.length
         ? baseOpts.ssPasswords
         : trojanPasswords;
-    const ssSpecs = buildShadowsocksKeySpecs(ssPasswords);
+    const ssSpecs = getCachedSsSpecs(ssPasswords);
 
     const opts = {
       proxyIP: overrides.proxyIP || baseOpts.proxyIP || '',

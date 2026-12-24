@@ -2,6 +2,7 @@
 // by simply uploading one file:
 //   - _worker.js        -> Cloudflare Pages (advanced mode) / dashboard upload
 //   - dist/worker.js    -> Cloudflare Workers dashboard upload
+//   - dist/esa.js       -> Aliyun ESA Edge Functions (no cloudflare:sockets / node:*)
 import { build } from 'esbuild';
 import { mkdir, writeFile } from 'node:fs/promises';
 
@@ -29,4 +30,15 @@ await build({ ...common, outfile: '_worker.js' });
 await build({ ...common, outfile: 'public/_worker.js' });
 await build({ ...common, outfile: 'dist/worker.js' });
 
-console.log('Built _worker.js, public/_worker.js, _routes.json and dist/worker.js');
+await build({
+  entryPoints: ['src/esa.js'],
+  bundle: true,
+  format: 'esm',
+  target: 'es2022',
+  platform: 'neutral',
+  external: [],
+  legalComments: 'none',
+  outfile: 'dist/esa.js',
+});
+
+console.log('Built _worker.js, public/_worker.js, _routes.json, dist/worker.js and dist/esa.js');

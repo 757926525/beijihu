@@ -114,8 +114,9 @@ export function panelPage({
   serverEpochMs = Date.now(),
   antiDetection = {},
   platform = 'cloudflare',
-  tcpSupported = platform !== 'vercel',
+  tcpSupported = platform !== 'vercel' && platform !== 'esa',
   udpRelaySupported = false,
+  cdnContext = {},
 }) {
   const effectiveHost = String(host || reqHost || '');
   const isDefaultWorkersDomain = /\.(?:workers\.dev|pages\.dev)$/i.test(effectiveHost);
@@ -128,6 +129,9 @@ export function panelPage({
   const defaultPreferredText = DEFAULT_PREFERRED.map((p) => `${p.addr}:${p.port}#${p.note}`).join('\n');
   const kvHealth = storageHealth?.kv || { bound: false, ok: false, state: 'unbound', kind: 'KV 存储', label: '未绑定（使用环境变量/内存）' };
   const dbHealth = storageHealth?.db || { bound: false, ok: false, state: 'unbound', kind: 'D1 数据库', label: '未绑定（可选）' };
+  const r2Health = storageHealth?.r2 || { bound: false, ok: false, state: 'unbound', kind: 'R2 / 对象存储桶', label: '未绑定（支持 JSON 备份/导出）' };
+  const upstashHealth = storageHealth?.upstash || { bound: false, ok: false, state: 'unbound', kind: 'Upstash Redis REST', label: '未配置（可选，跨平台通用）' };
+  const extKvHealth = storageHealth?.externalKv || { bound: false, ok: false, state: 'unbound', kind: '外部 REST KV', label: '未配置（可选，支持自建 KV API）' };
   const healthDotClass = (h) => (h?.state === 'connected' ? 'dot-ok' : h?.state === 'error' ? 'dot-err' : 'dot-idle');
   const activeTimezone = runtimeSettings.timezone || '';
   const resolvedTz = resolveEffectiveTimezone(activeTimezone, runtimeSettings.warpRegion || '');
@@ -138,6 +142,14 @@ export function panelPage({
   const routeStatusText = routeDiagnostics?.ok !== false
     ? `✅ 路由无冲突 (管理前缀: ${routeDiagnostics?.adminBase || base || '/'} · WS前缀: ${routeDiagnostics?.wsPrefix || '/'})`
     : `⚠️ ${(routeDiagnostics.warnings || []).join('；')}`;
+  const cdnInitText = (() => {
+    const label = cdnContext?.label || '直连源站（未检测到 CDN 回源头）';
+    const parts = [cdnContext?.viaCdn ? `🟢 当前请求已命中 CDN：${label}` : `⚪ 当前请求：${label}`];
+    if (cdnContext?.pop) parts.push(`POP: ${cdnContext.pop}`);
+    if (cdnContext?.clientIpHeader) parts.push(`真实IP头: ${cdnContext.clientIpHeader}`);
+    if (cdnContext?.traceHeader) parts.push(`链路追踪: ${cdnContext.traceHeader}`);
+    return parts.join(' · ');
+  })();
 
   return `<!doctype html>
 <html lang="zh-CN">
@@ -297,7 +309,7 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
     </summary>
     <div class="collapsible-body">
       <div class="sub-bar" style="margin-top:0;margin-bottom:12px;">
-        <button class="btn-sm" type="button" onclick="refreshStorageHealth()">🔄 刷新 KV / 数据库状态</button>
+        <button class="btn-sm" type="button" onclick="refreshStorageHealth()">🔄 刷新 KV / 数据库 / 存储桶状态</button>
       </div>
       <div class="meta-grid">
         <div class="meta-item">
@@ -309,7 +321,7 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
           <div class="meta-value">${escapeHtml(host)}</div>
         </div>
         <div class="meta-item">
-          <div class="meta-label">KV / 数据库真实连接状态</div>
+          <div class="meta-label">KV / 数据库 / 对象存储桶真实连接状态</div>
           <div class="meta-value" style="font-family:inherit;display:flex;flex-direction:column;gap:6px;">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
               <span class="status-dot ${healthDotClass(kvHealth)}" id="kvStatusDot" style="margin-right:2px;"></span>
@@ -320,6 +332,21 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
               <span class="status-dot ${healthDotClass(dbHealth)}" id="dbStatusDot" style="margin-right:2px;"></span>
               <span style="font-weight:600;font-size:12px;">数据库：</span>
               <span id="dbStatusText" style="font-size:12px;color:${dbHealth.state === 'connected' ? 'var(--green)' : dbHealth.state === 'error' ? 'var(--red)' : 'var(--muted)'};">${escapeHtml(dbHealth.label)}</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span class="status-dot ${healthDotClass(r2Health)}" id="r2StatusDot" style="margin-right:2px;"></span>
+              <span style="font-weight:600;font-size:12px;">对象存储桶：</span>
+              <span id="r2StatusText" style="font-size:12px;color:${r2Health.state === 'connected' ? 'var(--green)' : r2Health.state === 'error' ? 'var(--red)' : 'var(--muted)'};">${escapeHtml(r2Health.label)}</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span class="status-dot ${healthDotClass(upstashHealth)}" id="upstashStatusDot" style="margin-right:2px;"></span>
+              <span style="font-weight:600;font-size:12px;">Upstash Redis：</span>
+              <span id="upstashStatusText" style="font-size:12px;color:${upstashHealth.state === 'connected' ? 'var(--green)' : upstashHealth.state === 'error' ? 'var(--red)' : 'var(--muted)'};">${escapeHtml(upstashHealth.label)}</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span class="status-dot ${healthDotClass(extKvHealth)}" id="extKvStatusDot" style="margin-right:2px;"></span>
+              <span style="font-weight:600;font-size:12px;">外部 REST KV：</span>
+              <span id="extKvStatusText" style="font-size:12px;color:${extKvHealth.state === 'connected' ? 'var(--green)' : extKvHealth.state === 'error' ? 'var(--red)' : 'var(--muted)'};">${escapeHtml(extKvHealth.label)}</span>
             </div>
           </div>
         </div>
@@ -413,11 +440,11 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
       <div id="nodeList" class="node-list">加载中…</div>
       <div class="meta-item" style="margin-top:12px;border-color:${tcpSupported ? 'rgba(16,185,129,0.45)' : 'rgba(245,158,11,0.5)'};">
         <div class="meta-label" style="color:${tcpSupported ? 'var(--green)' : 'var(--yellow)'};">
-          ${tcpSupported ? `✅ 当前平台 (${escapeHtml(String(platform).toUpperCase())}) 支持产生有效 TCP 真连接节点` : '⚠️ 当前为 Vercel Serverless：仅托管面板与订阅，不支持入站 TCP/WS 隧道'}
+          ${tcpSupported ? `✅ 当前平台 (${escapeHtml(String(platform).toUpperCase())}) 支持产生有效 TCP 真连接节点` : platform === 'esa' ? '⚠️ 当前为阿里云 ESA 边缘函数：仅托管面板、订阅与多云存储，不支持 cloudflare:sockets 原始 TCP 出站代理' : '⚠️ 当前为 Vercel Serverless：仅托管面板与订阅，不支持入站 TCP/WS 隧道'}
         </div>
         <div style="font-size:12px;color:var(--muted);line-height:1.65;">
           • <strong>支持产生有效 TCP 节点的平台：</strong><strong>Cloudflare Workers / Pages</strong>、<strong>Docker / 独立 VPS</strong>、<strong>cloady.io / ClawCloud / Zeabur / Koyeb</strong>、<strong>Render / Railway / Fly.io</strong>、<strong>独角鲸等 Node.js 容器平台</strong>（非 CF 平台未设置 <code>PREFERRED_IPS</code> 时会自动切为 <code>direct</code> 直连本机域名/IP，避免误连 CF Anycast 导致无真连接）。<br>
-          • 默认已为 VLESS / Shadowsocks 内置 <strong>10 个 Cloudflare 优选 IP</strong>（开启上方「随机优选」后按运营商动态下发）。如需切换单个国家的真实出站 IP，请前往「🌍 国家落地 IP 切换」绑定该国出口。
+          • <strong>Cloudflare Pages 真连接 -1 排查清单：</strong>① <code>*.pages.dev</code> 在大陆易被 SNI 阻断，请绑定自定义域名并在「大陆优选」填入 <code>DOMAIN</code>；② 确认 CF SSL/TLS 为 <strong>Full / Full (Strict)</strong>（勿选 Flexible）；③ 本版已将 DoH 改为竞速模式并缩短故障转移超时，若仍失败请尝试切换下方 <code>PROXYIP</code>、开启 ECH 或关闭 <code>?ed=2560</code>。
         </div>
       </div>
     </div>
@@ -555,6 +582,21 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
         <button class="btn-sm btn-primary" type="button" onclick="saveChinaSettings()">💾 保存 CDN 配置并生成节点</button>
       </div>
       <p class="help-note" style="margin-top:0;margin-bottom:12px;">支持 VLESS / Shadowsocks 直接生成经由 <strong>腾讯云 CDN / EdgeOne</strong> 与 <strong>阿里云 CDN / DCDN / ESA</strong> 加速的有效真连接节点。程序会自动将腾讯云与阿里云节点的 <code>Host/SNI</code> 指向下方域名，并自动移除会触发国内 CDN WAF 拦截的 <code>?ed=2560</code>。</p>
+      <div class="meta-item" style="margin-bottom:12px;border-color:${cdnContext?.viaCdn ? 'rgba(16,185,129,0.45)' : 'rgba(156,163,175,0.35)'};">
+        <div class="meta-label">实时 CDN 回源命中状态（当前请求）</div>
+        <div id="cdnContextStatus" class="meta-value" style="font-family:inherit;line-height:1.6;color:${cdnContext?.viaCdn ? 'var(--green)' : 'var(--muted)'};">${escapeHtml(cdnInitText)}</div>
+        <div id="cdnSummaryStatus" class="help-note" style="margin-top:6px;">节点生成后将在此显示各 CDN 接入摘要（边缘入口分离数 / 回源域名 / ?ed=2560 兼容状态）。</div>
+        <div id="cdnConfigWarning" class="help-note" style="display:none;margin-top:6px;color:var(--yellow);"></div>
+      </div>
+      <div class="meta-item" style="margin-bottom:12px;background:rgba(99,102,241,0.06);border-color:rgba(99,102,241,0.28);">
+        <div class="meta-label">CDN 在节点中的 4 项真正作用</div>
+        <ol style="margin:6px 0 0 18px;font-size:12px;line-height:1.75;color:var(--text);">
+          <li><strong>分离接入地址与回源域名（Address vs Host/SNI）</strong>：客户端先连低延迟 CDN 边缘 IP（<code>address</code>），TLS 握手与 WebSocket 请求仍携带你的加速域名（<code>Host/SNI</code>），让边缘正确回源到本服务。</li>
+          <li><strong>隐藏源站真实 IP</strong>：外部流量仅接触 CDN 边缘节点，不直接暴露源站 VPS 或容器公网 IP，降低直连扫描与单点暴露风险。</li>
+          <li><strong>就近接入 POP 与运营商优选线路</strong>：通过就近边缘节点（如 <code>cf-ray</code> POP）与优选 IP，改善跨网丢包、绕路和高延迟。</li>
+          <li><strong>协议、缓存与真实 IP 协同</strong>：腾讯/阿里云节点自动移除 <code>?ed=2560</code> 避免 WAF 拦截；源站自动下发 <code>Cache-Control: no-store</code>、<code>CDN-Cache-Control: no-store</code> 与 <code>X-Accel-Buffering: no</code> 防止 CDN 缓存登录态/订阅或缓冲长连接；服务端识别 <code>CF-Connecting-IP</code> / <code>EO-Connecting-IP</code> / <code>Ali-CDN-Real-IP</code> 精准获取真实客户端 IP 做限流与网络匹配。</li>
+        </ol>
+      </div>
       <div class="meta-item" style="margin-bottom:12px;">
         <div class="meta-label">默认节点生成 CDN 模式 (CDN_MODE)</div>
         <select id="cfgCdnMode" class="btn-sm" style="width:100%;max-width:360px;">
@@ -1008,6 +1050,7 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
         • <strong>独立 VPS / Docker / Docker Compose (+ Caddy / Nginx)</strong>：✅ 完整支持 <strong>TCP 节点直连 + 原生 UDP Relay + 一键注册 VPS WireGuard 节点</strong>（未配 <code>PREFERRED_IPS</code> 时自动直连原域名/IP，无需找 PROXYIP）。<br>
         • <strong>cloady.io / ClawCloud / Zeabur / Koyeb / Render / Railway / Fly.io</strong>：✅ 支持 <strong>TCP 节点直连</strong>（非 CF 访问自动走 <code>direct</code>；支持粘贴 Docker 镜像名 <code>ghcr.io/&lt;用户名&gt;/&lt;仓库名&gt;:latest</code> 一键运行，容器 <code>/data</code> 已开放非 root 写入权限）。<br>
         • <strong>独角鲸平台等小型服务器</strong>：✅ 支持 <strong>TCP 节点直连</strong>（Node.js 20/22 运行 <code>npm start</code>，自动匹配分配端口与 <code>TLS_MODE</code>）。<br>
+        • <strong>阿里云 ESA Pages / 边缘函数（已修复部署报错）</strong>：已新增根目录 <code>esa.jsonc</code> 与无 <code>cloudflare:sockets</code> 依赖的 <code>dist/esa.js</code>（<code>assets.directory: "./public"</code>、<code>entry: "./dist/esa.js"</code>），彻底解决 <code>Both assets and function js file are not found</code> 报错；因 ESA 运行时不支持原始 TCP 出站且免费版默认不含 WebSocket，ESA 适合作为管理面板、<code>/sub/&lt;UUID&gt;</code> 订阅中心与多云存储枢纽，实际代理隧道请配合 Cloudflare Workers/Pages 或 Docker/VPS。<br>
         • <strong>Vercel Serverless</strong>：❌ <strong>不支持产生 TCP/WS 代理节点</strong>（Serverless 无长连接 WS/UDP），仅托管管理面板与 <code>/sub/&lt;UUID&gt;</code> 订阅中心。</p>
         <p style="margin-top:8px;"><strong>🐳 GitHub Actions 自动构建 Docker 镜像 + cloady.io 一键粘贴部署（已修复无法部署与工作流问题）：</strong><br>
         1. <strong>已修复常见部署报错：</strong><code>docker-compose.yml</code> 与 <code>docker-compose.image.yml</code> 已统一改为命名卷 <code>beijihu_data:/data</code>（带 <code>driver: local</code>）、移除硬编码 <code>container_name</code> 并修复 <code>image:</code> 字面量解析；<code>server.mjs</code> 已兼容 PaaS 注入的 <code>HOST</code>/<code>wss</code> 头与只读卷回退，并支持 <code>SIGTERM</code> 优雅退出。<br>
@@ -1113,6 +1156,44 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
         <button class="btn-sm btn-primary" type="button" onclick="updatePassword()">保存密码</button>
         <div id="passMsg" style="font-size:12px;margin-top:8px;"></div>
       </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>🗄️ 多云存储中心：KV / 数据库 / 免费对象存储桶与备份恢复</span>
+        <button class="btn-sm" type="button" onclick="refreshStorageHealth()">🔄 探测所有存储连接</button>
+      </div>
+      <div style="font-size:12.5px;line-height:1.8;color:var(--text);margin-bottom:14px;">
+        <div class="meta-item" style="margin-bottom:10px;">
+          <div class="meta-label">1. 接入 KV 对节点有什么作用？</div>
+          <div>• <strong>保存的是控制面板数据，不走代理流量：</strong>KV / 数据库 / 对象存储桶用来持久化管理密码、全局 <code>PROXYIP</code>、12 个国家落地 IP、WARP 历史记录和 VPS WireGuard 节点表。<br>
+          • <strong>不会直接提升节点速度或改变延迟：</strong>真连接速度和延迟取决于优选 IP、自定义域名、<code>PROXYIP</code> 与网络线路；绑定 KV 的核心价值是<strong>重启/更新部署/换设备后配置不丢失，且支持在线修改密码</strong>。</div>
+        </div>
+        <div class="meta-grid">
+          <div class="meta-item">
+            <div class="meta-label">2. 免费对象存储桶接入（推荐）</div>
+            <div style="color:var(--muted);">• <strong>Cloudflare R2</strong>（每月 <strong>10GB 免费、零出口流量费</strong>）：在 CF 控制台创建 Bucket 后，于 Pages/Workers 设置 → Bindings 添加 R2 绑定，变量名填 <code>BUCKET</code>（或 <code>R2</code>），即可自动持久化并支持下方一键云端快照备份/恢复。<br>
+            • 亦可搭配 <code>Backblaze B2</code> / <code>阿里云 OSS</code> 等免费或低成本对象存储保存导出的 JSON 快照。</div>
+          </div>
+          <div class="meta-item">
+            <div class="meta-label">3. 免费数据库与跨平台外部 KV 接入</div>
+            <div style="color:var(--muted);">• <strong>Cloudflare D1（原生免费 SQL）</strong>：在 CF 创建 D1 后绑定变量名 <code>DB</code>，系统自动建表 <code>settings</code>（优先级高于 KV）。<br>
+            • <strong>Upstash Redis REST（免费额度·全平台通用）</strong>：在 CF Pages、阿里云 ESA、Vercel、Docker 均只需配置环境变量 <code>UPSTASH_REDIS_REST_URL</code> 与 <code>UPSTASH_REDIS_REST_TOKEN</code>，无需平台绑定即可跨云共享状态。<br>
+            • <strong>自建外部 REST KV</strong>：配置 <code>EXTERNAL_KV_URL</code>（与可选 <code>EXTERNAL_KV_TOKEN</code>），支持标准 <code>GET/PUT /:key</code>。所有凭据仅留存在服务端环境变量中。</div>
+          </div>
+        </div>
+      </div>
+      <div class="sub-bar" style="margin-top:0;margin-bottom:10px;">
+        <button class="btn-sm btn-primary" type="button" onclick="downloadStorageBackup()">📥 导出 JSON 备份</button>
+        <label class="btn-sm" style="cursor:pointer;">
+          📤 导入 JSON 恢复
+          <input type="file" id="importBackupFile" accept=".json,application/json" style="display:none;" onchange="importStorageBackup(this)">
+        </label>
+        <button class="btn-sm" type="button" onclick="saveBackupToR2Click()">☁️ 备份快照到 R2/存储桶</button>
+        <button class="btn-sm" type="button" onclick="loadR2BackupList()">📂 刷新 R2 快照列表</button>
+      </div>
+      <div id="storageBackupMsg" class="help-note" style="margin-top:0;">说明：导出与云端快照均<strong>不包含</strong> <code>PASSWORD</code>、<code>UUID</code> 或外部存储 Token 等敏感密钥，可安全保存。</div>
+      <div id="r2BackupList" style="margin-top:10px;display:flex;flex-direction:column;gap:8px;"></div>
     </div>
   </div>
 
@@ -1250,6 +1331,51 @@ function applyStorageHealth(health){
   };
   setIndicator('kvStatusDot', 'kvStatusText', health.kv);
   setIndicator('dbStatusDot', 'dbStatusText', health.db);
+  setIndicator('r2StatusDot', 'r2StatusText', health.r2);
+  setIndicator('upstashStatusDot', 'upstashStatusText', health.upstash);
+  setIndicator('extKvStatusDot', 'extKvStatusText', health.externalKv);
+}
+
+function applyCdnContext(cdnContext, cdnSummary){
+  const statusEl = document.getElementById('cdnContextStatus');
+  if(statusEl && cdnContext && typeof cdnContext === 'object'){
+    const label = cdnContext.label || '直连源站（未检测到 CDN 回源头）';
+    const parts = [cdnContext.viaCdn ? ('🟢 当前请求已命中 CDN：' + label) : ('⚪ 当前请求：' + label)];
+    if(cdnContext.pop) parts.push('POP: ' + cdnContext.pop);
+    if(cdnContext.clientIpHeader) parts.push('真实IP头: ' + cdnContext.clientIpHeader);
+    if(cdnContext.traceHeader) parts.push('链路追踪: ' + cdnContext.traceHeader);
+    statusEl.style.color = cdnContext.viaCdn ? 'var(--green)' : 'var(--muted)';
+    statusEl.textContent = parts.join(' · ');
+  }
+  const summaryEl = document.getElementById('cdnSummaryStatus');
+  const warnEl = document.getElementById('cdnConfigWarning');
+  if(Array.isArray(cdnSummary)){
+    if(summaryEl){
+      if(cdnSummary.length === 0){
+        summaryEl.textContent = '当前未生成 CDN 节点摘要。';
+      }else{
+        summaryEl.textContent = cdnSummary.map((item) => {
+          const modeText = item.isDirect
+            ? '源站直连'
+            : (item.separatedEdgeCount > 0 ? ('优选分离 ' + item.separatedEdgeCount + '/' + item.endpointCount) : '域名直连');
+          const edText = item.omitEarlyData ? '已去?ed=2560' : '保留?ed';
+          const statusIcon = item.configured === false ? '⚠️未填专属域名(回落当前域)' : '✅已生效';
+          return item.label + ' [' + statusIcon + ' · ' + modeText + ' · ' + edText + ' · Host:' + (item.host || '-') + ']';
+        }).join(' ｜ ');
+      }
+    }
+    if(warnEl){
+      const unconfigured = cdnSummary.filter((item) => item && item.configured === false);
+      if(unconfigured.length > 0){
+        warnEl.style.display = 'block';
+        warnEl.textContent = '⚠️ 提示：' + unconfigured.map((item) => item.label).join('、') +
+          ' 尚未配置专属加速域名，当前仅回落到默认域名（并未真正经过对应 CDN 节点）。请先在对应云控制台创建站点回源到本服务并开启 WebSocket，再将加速域名填入下方并保存。';
+      }else{
+        warnEl.style.display = 'none';
+        warnEl.textContent = '';
+      }
+    }
+  }
 }
 
 async function refreshStorageHealth(){
@@ -1258,10 +1384,143 @@ async function refreshStorageHealth(){
     const data = await res.json();
     if(data && data.ok){
       applyStorageHealth(data);
-      showToast('KV / 数据库状态已刷新');
+      showToast('KV / 数据库 / 存储桶状态已刷新');
     }
   }catch(e){
     showToast('存储状态探测失败: ' + e.message);
+  }
+}
+
+function setBackupMsg(msg, isError){
+  const el = document.getElementById('storageBackupMsg');
+  if(!el) return;
+  el.textContent = msg;
+  el.style.color = isError ? 'var(--red)' : 'var(--green)';
+}
+
+function downloadStorageBackup(){
+  window.location.href = '${base}/api/storage-backup';
+  setBackupMsg('已开始导出 JSON 配置备份（不含敏感密钥）。', false);
+}
+
+async function importStorageBackup(input){
+  const file = input && input.files && input.files[0];
+  if(!file) return;
+  try{
+    const text = await file.text();
+    const snapshot = JSON.parse(text);
+    const res = await fetch('${base}/api/storage-backup', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'import', snapshot })
+    });
+    const data = await res.json();
+    if(data && data.ok){
+      setBackupMsg('已恢复：' + (data.restored || []).join('、') + '（当前存储：' + (data.backend || '内存') + '）', false);
+      showToast('备份已恢复');
+      if(typeof loadNodes === 'function') loadNodes();
+    } else {
+      setBackupMsg('恢复失败：' + (data.error || '未知错误'), true);
+    }
+  }catch(e){
+    setBackupMsg('备份文件解析或导入失败：' + e.message, true);
+  } finally {
+    input.value = '';
+  }
+}
+
+function renderR2Backups(backups){
+  const box = document.getElementById('r2BackupList');
+  if(!box) return;
+  box.textContent = '';
+  if(!Array.isArray(backups) || !backups.length){
+    const empty = document.createElement('div');
+    empty.className = 'help-note';
+    empty.style.marginTop = '0';
+    empty.textContent = '暂无 R2/存储桶云端快照（绑定 BUCKET/R2 后点击「备份快照到 R2/存储桶」创建）。';
+    box.appendChild(empty);
+    return;
+  }
+  backups.forEach(item => {
+    const row = document.createElement('div');
+    row.className = 'node-card';
+    row.style.padding = '10px 12px';
+    const info = document.createElement('div');
+    info.style.fontSize = '12px';
+    const title = document.createElement('div');
+    title.style.fontWeight = '600';
+    title.textContent = item.name || item.key || 'backup.json';
+    const sub = document.createElement('div');
+    sub.style.color = 'var(--muted)';
+    sub.textContent = (item.uploaded ? item.uploaded.slice(0, 19).replace('T', ' ') + ' · ' : '') + (item.size || 0) + ' B';
+    info.appendChild(title);
+    info.appendChild(sub);
+    const btn = document.createElement('button');
+    btn.className = 'btn-sm';
+    btn.type = 'button';
+    btn.textContent = '恢复此快照';
+    btn.onclick = () => restoreR2BackupClick(item.key);
+    row.appendChild(info);
+    row.appendChild(btn);
+    box.appendChild(row);
+  });
+}
+
+async function saveBackupToR2Click(){
+  setBackupMsg('正在写入 R2 / 对象存储桶快照…', false);
+  try{
+    const res = await fetch('${base}/api/storage-backup', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'save-r2' })
+    });
+    const data = await res.json();
+    if(data && data.ok){
+      setBackupMsg('云端快照已保存：' + (data.saved?.key || '') + '（' + (data.saved?.size || 0) + ' B）', false);
+      renderR2Backups(data.backups || []);
+      showToast('已备份到 R2 / 存储桶');
+    } else {
+      setBackupMsg(data.error || '备份失败', true);
+    }
+  }catch(e){
+    setBackupMsg('备份请求失败：' + e.message, true);
+  }
+}
+
+async function loadR2BackupList(){
+  try{
+    const res = await fetch('${base}/api/storage-backup?mode=r2');
+    const data = await res.json();
+    if(data && data.ok){
+      renderR2Backups(data.backups || []);
+      setBackupMsg('已读取 R2 / 对象存储桶快照列表（共 ' + (data.backups || []).length + ' 份）。', false);
+    } else {
+      setBackupMsg(data.error || '读取快照失败', true);
+    }
+  }catch(e){
+    setBackupMsg('读取快照列表失败：' + e.message, true);
+  }
+}
+
+async function restoreR2BackupClick(key){
+  if(!key) return;
+  setBackupMsg('正在从 R2 恢复快照：' + key + '…', false);
+  try{
+    const res = await fetch('${base}/api/storage-backup', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'restore-r2', key })
+    });
+    const data = await res.json();
+    if(data && data.ok){
+      setBackupMsg('已从快照恢复：' + (data.restored || []).join('、'), false);
+      showToast('R2 快照已恢复');
+      if(typeof loadNodes === 'function') loadNodes();
+    } else {
+      setBackupMsg(data.error || '恢复失败', true);
+    }
+  }catch(e){
+    setBackupMsg('恢复请求失败：' + e.message, true);
   }
 }
 
@@ -1351,6 +1610,7 @@ async function loadNodes(){
     allSsNodes = data.shadowsocks || [];
     allRegions = data.regions || [];
     if(data.storageHealth) applyStorageHealth(data.storageHealth);
+    if(data.cdnContext || data.cdnSummary) applyCdnContext(data.cdnContext, data.cdnSummary);
     const netBadge = document.getElementById('detectedNetBadge');
     if(netBadge && data.detectedNetwork){
       netBadge.textContent = '当前探测网络: ' + (data.detectedNetwork.label || '全球随机优选');
@@ -1771,6 +2031,7 @@ async function runTrueConnDiag(){
         ? ('✅ 路由精准匹配无冲突 (管理: ' + rd.adminBase + ' · WS: ' + rd.wsPrefix + ')')
         : ('⚠️ ' + (rd.warnings || []).join('；'));
     }
+    if(d.cdnContext) applyCdnContext(d.cdnContext);
   }catch(e){
     if(gEl){ gEl.style.color='var(--red)'; gEl.textContent='诊断异常: ' + e.message; }
   }

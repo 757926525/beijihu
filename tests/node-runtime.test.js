@@ -41,7 +41,7 @@ test('server.mjs safely normalizes PaaS HOST/PORT and falls back when DATA_DIR i
   const tmpFallback = await fs.mkdtemp(path.join(os.tmpdir(), 'beijihu-fb-'));
   try {
     const resolved = resolveWritableKvPath({
-      dataDir: '/proc/1/cannot-create-beijihu',
+      dataDir: '/dev/null/cannot-create-beijihu',
       fallbackDir: tmpFallback,
     });
     assert.equal(resolved, path.join(tmpFallback, 'kv.json'));

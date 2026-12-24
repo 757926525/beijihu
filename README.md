@@ -13,6 +13,7 @@
 | **cloady.io / ClawCloud / Zeabur / Koyeb / 1Panel** | ✅ **完全支持**（自动直连 `direct`） | 支持 TCP/WSS 节点；容器已放开 `/data` 权限，支持直接粘贴镜像名启动 | 粘贴镜像名 `ghcr.io/<用户名>/<仓库名>:latest` |
 | **Render / Railway / Fly.io** | ✅ **完全支持**（自动直连 `direct`） | 内置 `render.yaml` / `railway.json` / `fly.toml`，一键导入即运行 | Git 导入自动识别 |
 | **独角鲸平台等小型服务器** | ✅ **完全支持**（自动匹配端口/TLS） | 直接运行 Node 20/22，自动绑定 `PORT` 与 `0.0.0.0` | `npm install --omit=dev && npm start` |
+| **阿里云 ESA Pages / 边缘函数** | ⚠️ **仅托管面板/订阅/存储**（ESA 禁 `cloudflare:sockets`） | 已内置 `esa.jsonc` + `dist/esa.js` 修复部署报错；代理隧道请搭配 CF/VPS | Git 导入自动识别 `esa.jsonc` |
 | **Vercel Serverless** | ❌ **不支持入站 TCP/WS 隧道** | 仅适合作为面板 UI、`/sub/<UUID>` 订阅网关与网络诊断中心 | Git 导入自动部署 |
 
 > **关键真连接修复（已内置）：** 在非 Cloudflare 平台（如 `cloady.io`、Docker、VPS、Render、Railway、独角鲸）部署时，只要未绑定 CF 代理且未填 `PREFERRED_IPS`，节点与订阅会**自动切换为 `direct` 直连本机域名/IP**，不会再误用 Cloudflare Anycast IP 导致连接失败！
@@ -86,6 +87,21 @@ docker compose -f docker-compose.caddy.yml up -d --build
 1. 导入代码（运行环境选 Node.js 20 或 22）。
 2. 设置环境变量：`UUID`、`PASSWORD`、`HOST=0.0.0.0`、`PREFERRED_IPS=direct`、`DEPLOY_PLATFORM=docker`、`DATA_DIR=./data`；无 HTTPS 证书时设 `TLS_MODE=auto` 或 `none`，有 HTTPS 域名设 `TLS_MODE=tls`。
 3. 构建命令：`npm install --omit=dev`；启动命令：`npm start`（自动读取平台注入的 `PORT`）。
+
+### 方式 4：阿里云 ESA Pages / 边缘函数（已修复 `Both assets and function js file are not found`）
+
+- 仓库根目录已内置 [`esa.jsonc`](esa.jsonc)，自动配置：
+  - `entry`: `./dist/esa.js`（由 `npm run build` 单独打包，**不含** `cloudflare:sockets` 与 `node:*` 依赖）
+  - `assets.directory`: `./public`
+  - `buildCommand`: `npm run build`
+- 环境变量需配置 `UUID` 与 `PASSWORD`（如需跨平台保存配置，推荐同时配置 `UPSTASH_REDIS_REST_URL` 与 `UPSTASH_REDIS_REST_TOKEN`）。
+- *能力说明*：阿里云 ESA 边缘函数不支持原始 TCP Socket 出站且免费版默认不含 WebSocket，因此 ESA 适合作为面板、`/sub/<UUID>` 订阅中心与多云存储管理入口；实际代理转发请部署在 Cloudflare Workers/Pages 或 Docker/VPS。
+
+### 方式 5：KV / 免费数据库 / 免费对象存储桶（多云持久化）
+
+- **接入 KV 对节点有什么作用？** KV / 数据库 / 存储桶保存的是控制面板数据（管理密码、全局 `PROXYIP`、12 国落地 IP、WARP 历史、VPS WG 节点表），**不走代理流量、不直接提速或降延迟**；核心作用是重启/重部署/跨设备配置不丢失，并支持在线改密。
+- **免费对象存储桶**：推荐 **Cloudflare R2**（每月 10GB 免费、零出口流量费），在 CF 控制台绑定变量名 `BUCKET`（或 `R2`）后支持自动持久化及一键云端快照备份/恢复。
+- **免费数据库 / 外部 REST KV**：支持 **Cloudflare D1**（绑定变量名 `DB`）、**Upstash Redis REST**（填 `UPSTASH_REDIS_REST_URL` 与 `UPSTASH_REDIS_REST_TOKEN`，CF/ESA/Vercel/Docker 全平台通用），以及任意标准 HTTP REST KV（`EXTERNAL_KV_URL` + 可选 `EXTERNAL_KV_TOKEN`）。
 
 ---
 

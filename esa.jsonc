@@ -1,0 +1,9 @@
+{
+  "name": "beijihu",
+  "entry": "./dist/esa.js",
+  "installCommand": "npm install --no-audit --no-fund",
+  "buildCommand": "npm run build",
+  "assets": {
+    "directory": "./public"
+  }
+}

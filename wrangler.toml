@@ -15,3 +15,13 @@ keep_vars = true
 # binding = "KV"
 # id = "你的_KV_NAMESPACE_ID"
 
+# 可选 D1 数据库绑定（免费额度充足，绑定后自动创建 settings 表并优先于 KV 使用）：
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "beijihu-db"
+# database_id = "你的_D1_DATABASE_ID"
+
+# 可选 R2 对象存储桶绑定（每月 10GB 免费、零出口流量费，支持状态持久化与配置快照备份/恢复）：
+# [[r2_buckets]]
+# binding = "BUCKET"
+# bucket_name = "beijihu-backup"

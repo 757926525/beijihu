@@ -1315,6 +1315,7 @@ function markRecentBlockedDirectHost(host) {
   }
   recentBlockedDirectHosts.set(key, Date.now() + BLOCKED_HOST_TTL_MS);
 }
+var DOH_NEGATIVE_CACHE_TTL_MS = 15e3;
 async function resolveHostnameIps(host, dohUrls = DEFAULT_DOH_URLS, timeoutMs = 1200) {
   if (!host || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(":")) return [];
   const key = host.toLowerCase();
@@ -1322,26 +1323,38 @@ async function resolveHostnameIps(host, dohUrls = DEFAULT_DOH_URLS, timeoutMs = 
   if (cached && cached.expiresAt > Date.now()) {
     return cached.ips;
   }
-  for (const dohUrl of dohUrls) {
-    try {
-      const url = new URL(dohUrl);
-      url.searchParams.set("name", host);
-      url.searchParams.set("type", "A");
-      const res = await fetch(url.toString(), {
-        headers: { accept: "application/dns-json" },
-        signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : void 0
-      });
-      if (!res.ok) continue;
-      const data = await res.json();
-      const ips = Array.isArray(data.Answer) ? data.Answer.filter((a) => a.type === 1 && typeof a.data === "string" && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(a.data)).map((a) => a.data).slice(0, 4) : [];
-      if (ips.length) {
-        dohHostCache.set(key, { ips, expiresAt: Date.now() + DOH_CACHE_TTL_MS });
-        return ips;
-      }
-    } catch {
+  const urls = Array.isArray(dohUrls) ? dohUrls.filter(Boolean) : [];
+  if (!urls.length) return [];
+  const queryOne = async (dohUrl) => {
+    const url = new URL(dohUrl);
+    url.searchParams.set("name", host);
+    url.searchParams.set("type", "A");
+    const res = await fetch(url.toString(), {
+      headers: { accept: "application/dns-json" },
+      signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : void 0
+    });
+    if (!res.ok) throw new Error(`DoH HTTP ${res.status}`);
+    const data = await res.json();
+    const ips = Array.isArray(data.Answer) ? data.Answer.filter((a) => a.type === 1 && typeof a.data === "string" && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(a.data)).map((a) => a.data).slice(0, 4) : [];
+    if (!ips.length) throw new Error("No A records");
+    return ips;
+  };
+  try {
+    const ips = await Promise.any(urls.map((u) => queryOne(u)));
+    if (dohHostCache.size >= 256) {
+      const firstKey = dohHostCache.keys().next().value;
+      if (firstKey) dohHostCache.delete(firstKey);
     }
+    dohHostCache.set(key, { ips, expiresAt: Date.now() + DOH_CACHE_TTL_MS });
+    return ips;
+  } catch {
+    if (dohHostCache.size >= 256) {
+      const firstKey = dohHostCache.keys().next().value;
+      if (firstKey) dohHostCache.delete(firstKey);
+    }
+    dohHostCache.set(key, { ips: [], expiresAt: Date.now() + DOH_NEGATIVE_CACHE_TTL_MS });
+    return [];
   }
-  return [];
 }
 function normalizeAvoidRegionSet(avoidRegions) {
   const list = Array.isArray(avoidRegions) ? avoidRegions : String(avoidRegions || "").split(/[\s,;]+/);
@@ -1469,7 +1482,7 @@ async function createResilientTcpBridge({
   };
   let plan = buildDialPlan(dialArgs);
   if (preferProxyOverCfIp && !landingFirst && plan.length > 1 && plan[0]?.kind === "direct" && targetHost && !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(targetHost) && !targetHost.includes(":") && Array.isArray(dohUrls) && dohUrls.length > 0) {
-    const resolvedIps = await resolveHostnameIps(targetHost, dohUrls, 380);
+    const resolvedIps = await resolveHostnameIps(targetHost, dohUrls, 300);
     if (resolvedIps.some((ip) => isCloudflareIp(ip))) {
       markRecentBlockedDirectHost(targetHost);
       plan = buildDialPlan(dialArgs);
@@ -1577,7 +1590,7 @@ async function createResilientTcpBridge({
     const cacheKey = `${candidate.host.toLowerCase()}:${candidate.port}`;
     if (expandedProxyHosts.has(cacheKey)) return;
     expandedProxyHosts.add(cacheKey);
-    const ips = await resolveHostnameIps(candidate.host, dohUrls, 600);
+    const ips = await resolveHostnameIps(candidate.host, dohUrls, 450);
     if (!ips.length) return;
     const maxExpand = candidateIndex < plan.length ? 2 : 4;
     const extra = ips.filter((ip) => ip !== candidate.host && getProxyHealthScore(ip) >= 0).slice(0, maxExpand).map((ip) => ({
@@ -1599,8 +1612,8 @@ async function createResilientTcpBridge({
       }
       const isNonCfDirect = !preferProxyOverCfIp && candidate.kind === "direct";
       const hasMore = candidateIndex < plan.length;
-      const stepDialTimeoutMs = hasMore ? isNonCfDirect ? Math.min(dialTimeoutMs, 2800) : Math.min(dialTimeoutMs, 2400) : dialTimeoutMs;
-      const stepFirstByteTimeoutMs = hasMore && firstByteTimeoutMs > 0 ? isNonCfDirect ? Math.min(firstByteTimeoutMs, 2600) : Math.min(firstByteTimeoutMs, 2200) : firstByteTimeoutMs;
+      const stepDialTimeoutMs = hasMore ? isNonCfDirect ? Math.min(dialTimeoutMs, 2200) : Math.min(dialTimeoutMs, 1800) : dialTimeoutMs;
+      const stepFirstByteTimeoutMs = hasMore && firstByteTimeoutMs > 0 ? isNonCfDirect ? Math.min(firstByteTimeoutMs, 2200) : Math.min(firstByteTimeoutMs, 1800) : firstByteTimeoutMs;
       let dialed;
       try {
         dialed = await dialCandidate(candidate, stepDialTimeoutMs);
@@ -2647,6 +2660,560 @@ async function probeTrueConnection({
   };
 }
 
+// src/storage.js
+var DEFAULT_HTTP_TIMEOUT_MS = 3500;
+var DEFAULT_R2_PREFIX = "beijihu/";
+var MAX_BACKUP_KEY_LEN = 120;
+function isPrivateOrLocalHost(hostname) {
+  const host = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return true;
+  if (host === "localhost" || host === "::1" || host === "0.0.0.0" || host === "metadata.google.internal" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
+    return true;
+  }
+  if (host.includes(":")) {
+    if (host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd") || host === "::" || host.startsWith("::ffff:127.") || host.startsWith("::ffff:10.") || host.startsWith("::ffff:169.254.") || host.startsWith("::ffff:192.168.")) {
+      return true;
+    }
+    return false;
+  }
+  const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+function isSafeExternalHttpUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password) return false;
+    if (isPrivateOrLocalHost(parsed.hostname)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+function getR2Binding(env = {}) {
+  const bucket = env?.R2 || env?.BUCKET || null;
+  if (bucket && typeof bucket.get === "function" && typeof bucket.put === "function") {
+    return bucket;
+  }
+  return null;
+}
+function getR2Prefix(env = {}) {
+  const raw = String(env?.R2_BACKUP_PREFIX || DEFAULT_R2_PREFIX).trim();
+  const safe = raw.replace(/^\/+/, "").replace(/[^a-zA-Z0-9/_-]/g, "");
+  if (!safe) return DEFAULT_R2_PREFIX;
+  return safe.endsWith("/") ? safe : `${safe}/`;
+}
+function getUpstashConfig(env = {}) {
+  const url = String(env?.UPSTASH_REDIS_REST_URL || "").trim().replace(/\/+$/, "");
+  const token = String(env?.UPSTASH_REDIS_REST_TOKEN || "").trim();
+  if (!url || !token) return null;
+  if (!isSafeExternalHttpUrl(url)) return { invalidUrl: true, url };
+  return { url, token };
+}
+function getExternalKvConfig(env = {}) {
+  const url = String(env?.EXTERNAL_KV_URL || "").trim().replace(/\/+$/, "");
+  const token = String(env?.EXTERNAL_KV_TOKEN || "").trim();
+  if (!url) return null;
+  if (!isSafeExternalHttpUrl(url)) return { invalidUrl: true, url };
+  return { url, token };
+}
+function timeoutSignal(ms = DEFAULT_HTTP_TIMEOUT_MS) {
+  return typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(ms) : void 0;
+}
+async function upstashCommand(cfg, commandArgs) {
+  const res = await fetch(cfg.url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${cfg.token}`,
+      "content-type": "application/json"
+    },
+    body: JSON.stringify(commandArgs),
+    signal: timeoutSignal()
+  });
+  if (!res.ok) {
+    throw new Error(`Upstash HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  if (data && data.error) {
+    throw new Error(String(data.error));
+  }
+  return data ? data.result : null;
+}
+function buildExternalKvHeaders(cfg, extra = {}) {
+  const headers = { ...extra };
+  if (cfg.token) headers.Authorization = `Bearer ${cfg.token}`;
+  return headers;
+}
+function safeStorageKey(key) {
+  return `beijihu:${String(key || "").replace(/[^a-zA-Z0-9_:-]/g, "_")}`;
+}
+function hasPersistentStorage(env = {}) {
+  if (env?.DB && typeof env.DB.prepare === "function") return true;
+  if (env?.KV && typeof env.KV.get === "function") return true;
+  const up = getUpstashConfig(env);
+  if (up && !up.invalidUrl) return true;
+  const ext = getExternalKvConfig(env);
+  if (ext && !ext.invalidUrl) return true;
+  if (getR2Binding(env)) return true;
+  return false;
+}
+function getStorageBackendLabel(env = {}) {
+  if (env?.DB && typeof env.DB.prepare === "function") return "D1 \u6570\u636E\u5E93";
+  if (env?.KV && typeof env.KV.get === "function") return "KV \u5B58\u50A8";
+  const up = getUpstashConfig(env);
+  if (up && !up.invalidUrl) return "Upstash Redis (\u5916\u90E8 REST)";
+  const ext = getExternalKvConfig(env);
+  if (ext && !ext.invalidUrl) return "\u5916\u90E8 REST KV";
+  if (getR2Binding(env)) return "R2 / \u5BF9\u8C61\u5B58\u50A8\u6876";
+  return "\u73AF\u5883\u53D8\u91CF (PASSWORD)";
+}
+async function storageGet(env = {}, key) {
+  const safeKey = String(key || "").trim();
+  if (!safeKey) return { found: false, value: null, backend: null, persistent: false };
+  let firstPersistentBackend = null;
+  if (env.DB && typeof env.DB.prepare === "function") {
+    firstPersistentBackend = firstPersistentBackend || "D1";
+    try {
+      const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind(safeKey).first();
+      if (row && row.value !== void 0 && row.value !== null && String(row.value) !== "") {
+        return { found: true, value: String(row.value), backend: "D1", persistent: true };
+      }
+    } catch {
+    }
+  }
+  if (env.KV && typeof env.KV.get === "function") {
+    firstPersistentBackend = firstPersistentBackend || "KV";
+    try {
+      const val = await env.KV.get(safeKey);
+      if (val !== void 0 && val !== null && String(val) !== "") {
+        return { found: true, value: String(val), backend: "KV", persistent: true };
+      }
+    } catch {
+    }
+  }
+  const upstash = getUpstashConfig(env);
+  if (upstash && !upstash.invalidUrl) {
+    firstPersistentBackend = firstPersistentBackend || "Upstash Redis";
+    try {
+      const val = await upstashCommand(upstash, ["GET", safeStorageKey(safeKey)]);
+      if (val !== void 0 && val !== null && String(val) !== "") {
+        return { found: true, value: String(val), backend: "Upstash Redis", persistent: true };
+      }
+    } catch {
+    }
+  }
+  const extKv = getExternalKvConfig(env);
+  if (extKv && !extKv.invalidUrl) {
+    firstPersistentBackend = firstPersistentBackend || "\u5916\u90E8 REST KV";
+    try {
+      const res = await fetch(`${extKv.url}/${encodeURIComponent(safeStorageKey(safeKey))}`, {
+        method: "GET",
+        headers: buildExternalKvHeaders(extKv),
+        signal: timeoutSignal()
+      });
+      if (res.ok) {
+        const text = await res.text();
+        if (text) {
+          return { found: true, value: text, backend: "\u5916\u90E8 REST KV", persistent: true };
+        }
+      }
+    } catch {
+    }
+  }
+  const r2 = getR2Binding(env);
+  if (r2) {
+    firstPersistentBackend = firstPersistentBackend || "R2 \u5BF9\u8C61\u5B58\u50A8";
+    try {
+      const obj = await r2.get(`${getR2Prefix(env)}state/${safeKey}.json`);
+      if (obj) {
+        const text = typeof obj.text === "function" ? await obj.text() : String(obj);
+        if (text) {
+          return { found: true, value: text, backend: "R2 \u5BF9\u8C61\u5B58\u50A8", persistent: true };
+        }
+      }
+    } catch {
+    }
+  }
+  return {
+    found: false,
+    value: null,
+    backend: firstPersistentBackend,
+    persistent: Boolean(firstPersistentBackend)
+  };
+}
+async function storagePut(env = {}, key, value) {
+  const safeKey = String(key || "").trim();
+  const serialized = typeof value === "string" ? value : JSON.stringify(value);
+  if (!safeKey) return { backend: null, persistent: false };
+  if (env.DB && typeof env.DB.prepare === "function") {
+    try {
+      await env.DB.prepare(
+        "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)"
+      ).run();
+      await env.DB.prepare(
+        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+      ).bind(safeKey, serialized).run();
+      return { backend: "D1", persistent: true };
+    } catch {
+    }
+  }
+  if (env.KV && typeof env.KV.put === "function") {
+    try {
+      await env.KV.put(safeKey, serialized);
+      return { backend: "KV", persistent: true };
+    } catch {
+    }
+  }
+  const upstash = getUpstashConfig(env);
+  if (upstash && !upstash.invalidUrl) {
+    try {
+      await upstashCommand(upstash, ["SET", safeStorageKey(safeKey), serialized]);
+      return { backend: "Upstash Redis", persistent: true };
+    } catch {
+    }
+  }
+  const extKv = getExternalKvConfig(env);
+  if (extKv && !extKv.invalidUrl) {
+    try {
+      const res = await fetch(`${extKv.url}/${encodeURIComponent(safeStorageKey(safeKey))}`, {
+        method: "PUT",
+        headers: buildExternalKvHeaders(extKv, { "content-type": "text/plain;charset=utf-8" }),
+        body: serialized,
+        signal: timeoutSignal()
+      });
+      if (res.ok) {
+        return { backend: "\u5916\u90E8 REST KV", persistent: true };
+      }
+    } catch {
+    }
+  }
+  const r2 = getR2Binding(env);
+  if (r2) {
+    try {
+      await r2.put(`${getR2Prefix(env)}state/${safeKey}.json`, serialized, {
+        httpMetadata: { contentType: "application/json;charset=utf-8" }
+      });
+      return { backend: "R2 \u5BF9\u8C61\u5B58\u50A8", persistent: true };
+    } catch {
+    }
+  }
+  return { backend: null, persistent: false };
+}
+async function checkAllStorageHealth(env = {}, platform = "cloudflare") {
+  const isDiskKv = Boolean(env.KV_FILE || env.DATA_DIR || platform === "docker");
+  const checkKv = async () => {
+    if (!env.KV || typeof env.KV.get !== "function") {
+      return {
+        bound: false,
+        ok: false,
+        state: "unbound",
+        kind: isDiskKv ? "\u78C1\u76D8 KV" : "KV \u5B58\u50A8",
+        latencyMs: null,
+        label: "\u672A\u7ED1\u5B9A\uFF08\u4F7F\u7528\u73AF\u5883\u53D8\u91CF/\u5185\u5B58\uFF09"
+      };
+    }
+    const startedAt = Date.now();
+    try {
+      await env.KV.get("__health_check__");
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      return {
+        bound: true,
+        ok: true,
+        state: "connected",
+        kind: isDiskKv ? "\u78C1\u76D8 KV" : "KV \u5B58\u50A8",
+        latencyMs,
+        label: `${isDiskKv ? "\u78C1\u76D8 KV" : "KV"} \u5DF2\u8FDE\u63A5 (${latencyMs}ms)`
+      };
+    } catch (err) {
+      return {
+        bound: true,
+        ok: false,
+        state: "error",
+        kind: isDiskKv ? "\u78C1\u76D8 KV" : "KV \u5B58\u50A8",
+        latencyMs: Math.max(0, Date.now() - startedAt),
+        error: String(err?.message || err),
+        label: `KV \u8FDE\u63A5\u5F02\u5E38: ${String(err?.message || err).slice(0, 60)}`
+      };
+    }
+  };
+  const checkDb = async () => {
+    if (!env.DB || typeof env.DB.prepare !== "function") {
+      return {
+        bound: false,
+        ok: false,
+        state: "unbound",
+        kind: "D1 \u6570\u636E\u5E93",
+        latencyMs: null,
+        label: "\u672A\u7ED1\u5B9A\uFF08\u53EF\u9009\uFF09"
+      };
+    }
+    const startedAt = Date.now();
+    try {
+      await env.DB.prepare("SELECT 1 AS ok").first();
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      return {
+        bound: true,
+        ok: true,
+        state: "connected",
+        kind: "D1 \u6570\u636E\u5E93",
+        latencyMs,
+        label: `D1 \u6570\u636E\u5E93\u5DF2\u8FDE\u63A5 (${latencyMs}ms)`
+      };
+    } catch (err) {
+      return {
+        bound: true,
+        ok: false,
+        state: "error",
+        kind: "D1 \u6570\u636E\u5E93",
+        latencyMs: Math.max(0, Date.now() - startedAt),
+        error: String(err?.message || err),
+        label: `\u6570\u636E\u5E93\u8FDE\u63A5\u5F02\u5E38: ${String(err?.message || err).slice(0, 60)}`
+      };
+    }
+  };
+  const checkR2 = async () => {
+    const r22 = getR2Binding(env);
+    if (!r22) {
+      return {
+        bound: false,
+        ok: false,
+        state: "unbound",
+        kind: "R2 / \u5BF9\u8C61\u5B58\u50A8\u6876",
+        latencyMs: null,
+        label: "\u672A\u7ED1\u5B9A\uFF08\u652F\u6301 JSON \u5907\u4EFD/\u5BFC\u51FA\uFF09"
+      };
+    }
+    const startedAt = Date.now();
+    try {
+      const probeKey = `${getR2Prefix(env)}__health_check__.json`;
+      if (typeof r22.head === "function") {
+        await r22.head(probeKey);
+      } else {
+        await r22.get(probeKey);
+      }
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      return {
+        bound: true,
+        ok: true,
+        state: "connected",
+        kind: "R2 / \u5BF9\u8C61\u5B58\u50A8\u6876",
+        latencyMs,
+        label: `R2 \u5BF9\u8C61\u5B58\u50A8\u5DF2\u8FDE\u63A5 (${latencyMs}ms)`
+      };
+    } catch (err) {
+      return {
+        bound: true,
+        ok: false,
+        state: "error",
+        kind: "R2 / \u5BF9\u8C61\u5B58\u50A8\u6876",
+        latencyMs: Math.max(0, Date.now() - startedAt),
+        error: String(err?.message || err),
+        label: `R2 \u8FDE\u63A5\u5F02\u5E38: ${String(err?.message || err).slice(0, 60)}`
+      };
+    }
+  };
+  const checkUpstash = async () => {
+    const cfg = getUpstashConfig(env);
+    if (!cfg) {
+      return {
+        bound: false,
+        ok: false,
+        state: "unbound",
+        kind: "Upstash Redis REST",
+        latencyMs: null,
+        label: "\u672A\u914D\u7F6E\uFF08\u53EF\u9009\uFF0C\u8DE8\u5E73\u53F0\u901A\u7528\uFF09"
+      };
+    }
+    if (cfg.invalidUrl) {
+      return {
+        bound: true,
+        ok: false,
+        state: "error",
+        kind: "Upstash Redis REST",
+        latencyMs: null,
+        error: "URL \u4E0D\u5408\u6CD5\u6216\u6307\u5411\u5185\u7F51/\u56DE\u73AF\u5730\u5740",
+        label: "Upstash URL \u5B89\u5168\u6821\u9A8C\u672A\u901A\u8FC7"
+      };
+    }
+    const startedAt = Date.now();
+    try {
+      await upstashCommand(cfg, ["PING"]);
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      return {
+        bound: true,
+        ok: true,
+        state: "connected",
+        kind: "Upstash Redis REST",
+        latencyMs,
+        label: `Upstash Redis \u5DF2\u8FDE\u63A5 (${latencyMs}ms)`
+      };
+    } catch (err) {
+      return {
+        bound: true,
+        ok: false,
+        state: "error",
+        kind: "Upstash Redis REST",
+        latencyMs: Math.max(0, Date.now() - startedAt),
+        error: String(err?.message || err),
+        label: `Upstash \u8FDE\u63A5\u5F02\u5E38: ${String(err?.message || err).slice(0, 60)}`
+      };
+    }
+  };
+  const checkExternalKv = async () => {
+    const cfg = getExternalKvConfig(env);
+    if (!cfg) {
+      return {
+        bound: false,
+        ok: false,
+        state: "unbound",
+        kind: "\u5916\u90E8 REST KV",
+        latencyMs: null,
+        label: "\u672A\u914D\u7F6E\uFF08\u53EF\u9009\uFF0C\u652F\u6301\u81EA\u5EFA KV API\uFF09"
+      };
+    }
+    if (cfg.invalidUrl) {
+      return {
+        bound: true,
+        ok: false,
+        state: "error",
+        kind: "\u5916\u90E8 REST KV",
+        latencyMs: null,
+        error: "URL \u4E0D\u5408\u6CD5\u6216\u6307\u5411\u5185\u7F51/\u56DE\u73AF\u5730\u5740",
+        label: "\u5916\u90E8 KV URL \u5B89\u5168\u6821\u9A8C\u672A\u901A\u8FC7"
+      };
+    }
+    const startedAt = Date.now();
+    try {
+      const res = await fetch(`${cfg.url}/${encodeURIComponent(safeStorageKey("__health_check__"))}`, {
+        method: "GET",
+        headers: buildExternalKvHeaders(cfg),
+        signal: timeoutSignal()
+      });
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      if (res.ok || res.status === 404) {
+        return {
+          bound: true,
+          ok: true,
+          state: "connected",
+          kind: "\u5916\u90E8 REST KV",
+          latencyMs,
+          label: `\u5916\u90E8 REST KV \u5DF2\u8FDE\u63A5 (${latencyMs}ms)`
+        };
+      }
+      throw new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      return {
+        bound: true,
+        ok: false,
+        state: "error",
+        kind: "\u5916\u90E8 REST KV",
+        latencyMs: Math.max(0, Date.now() - startedAt),
+        error: String(err?.message || err),
+        label: `\u5916\u90E8 KV \u5F02\u5E38: ${String(err?.message || err).slice(0, 60)}`
+      };
+    }
+  };
+  const [kv, db, r2, upstash, externalKv] = await Promise.all([
+    checkKv(),
+    checkDb(),
+    checkR2(),
+    checkUpstash(),
+    checkExternalKv()
+  ]);
+  return {
+    kv,
+    db,
+    r2,
+    upstash,
+    externalKv,
+    activeBackend: getStorageBackendLabel(env),
+    anyPersistent: hasPersistentStorage(env),
+    checkedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function buildStorageSnapshot({
+  runtimeSettings = {},
+  regionExits = {},
+  warpHistory = [],
+  vpsWgState = null
+} = {}) {
+  return {
+    schema: "beijihu-backup",
+    version: 1,
+    exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    runtimeSettings,
+    regionExits,
+    warpHistory: Array.isArray(warpHistory) ? warpHistory : [],
+    vpsWgState: vpsWgState && typeof vpsWgState === "object" ? vpsWgState : null
+  };
+}
+function sanitizeBackupKey(env, rawKey) {
+  const prefix = `${getR2Prefix(env)}backups/`;
+  const clean = String(rawKey || "").trim().slice(0, MAX_BACKUP_KEY_LEN);
+  if (!clean) return "";
+  const normalized = clean.startsWith(prefix) ? clean : `${prefix}${clean.replace(/^\/+/, "")}`;
+  if (!normalized.startsWith(prefix) || normalized.includes("..") || !normalized.endsWith(".json")) {
+    return "";
+  }
+  return normalized;
+}
+async function saveBackupToR2(env = {}, snapshot = {}) {
+  const r2 = getR2Binding(env);
+  if (!r2) {
+    throw new Error("\u5F53\u524D\u672A\u7ED1\u5B9A R2 / \u5BF9\u8C61\u5B58\u50A8\u6876\uFF08\u53D8\u91CF\u540D\u9700\u4E3A R2 \u6216 BUCKET\uFF09\u3002");
+  }
+  const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
+  const key = `${getR2Prefix(env)}backups/backup-${stamp}.json`;
+  const body = JSON.stringify(snapshot, null, 2);
+  await r2.put(key, body, {
+    httpMetadata: { contentType: "application/json;charset=utf-8" }
+  });
+  return { key, size: body.length, exportedAt: snapshot.exportedAt || (/* @__PURE__ */ new Date()).toISOString() };
+}
+async function listR2Backups(env = {}) {
+  const r2 = getR2Binding(env);
+  if (!r2 || typeof r2.list !== "function") {
+    return [];
+  }
+  const prefix = `${getR2Prefix(env)}backups/`;
+  const listed = await r2.list({ prefix, limit: 30 });
+  const objects = Array.isArray(listed?.objects) ? listed.objects : [];
+  return objects.filter((obj) => obj && typeof obj.key === "string" && obj.key.endsWith(".json")).map((obj) => ({
+    key: obj.key,
+    name: obj.key.slice(prefix.length),
+    size: Number(obj.size || 0),
+    uploaded: obj.uploaded ? new Date(obj.uploaded).toISOString() : ""
+  })).sort((a, b) => String(b.uploaded || b.name).localeCompare(String(a.uploaded || a.name)));
+}
+async function restoreBackupFromR2(env = {}, rawKey) {
+  const r2 = getR2Binding(env);
+  if (!r2) {
+    throw new Error("\u5F53\u524D\u672A\u7ED1\u5B9A R2 / \u5BF9\u8C61\u5B58\u50A8\u6876\uFF08\u53D8\u91CF\u540D\u9700\u4E3A R2 \u6216 BUCKET\uFF09\u3002");
+  }
+  const key = sanitizeBackupKey(env, rawKey);
+  if (!key) {
+    throw new Error("\u5907\u4EFD\u6587\u4EF6\u8DEF\u5F84\u65E0\u6548\u3002");
+  }
+  const obj = await r2.get(key);
+  if (!obj) {
+    throw new Error("\u672A\u5728\u5BF9\u8C61\u5B58\u50A8\u6876\u4E2D\u627E\u5230\u8BE5\u5907\u4EFD\u6587\u4EF6\u3002");
+  }
+  const text = typeof obj.text === "function" ? await obj.text() : String(obj);
+  const parsed = JSON.parse(text);
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("\u5907\u4EFD\u6587\u4EF6\u683C\u5F0F\u65E0\u6548\u3002");
+  }
+  return { key, snapshot: parsed };
+}
+
 // src/regions.js
 var POPULAR_REGIONS = [
   { code: "US", flag: "\u{1F1FA}\u{1F1F8}", name: "\u7F8E\u56FD", en: "United States", tier: "core" },
@@ -2929,18 +3496,12 @@ async function loadRegionExits(env = {}) {
     merged.GB = String(env.EXIT_UK).trim();
   }
   let persisted = null;
-  if (env.DB && typeof env.DB.prepare === "function") {
+  const stored = await storageGet(env, "region_exits");
+  if (stored.found && stored.value) {
     try {
-      const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind("region_exits").first();
-      if (row && row.value) persisted = JSON.parse(String(row.value));
+      persisted = JSON.parse(stored.value);
     } catch {
-    }
-  }
-  if (!persisted && env.KV && typeof env.KV.get === "function") {
-    try {
-      const raw = await env.KV.get("region_exits");
-      if (raw) persisted = JSON.parse(raw);
-    } catch {
+      persisted = null;
     }
   }
   if (!persisted && memoryRegionExits.size > 0) {
@@ -2973,26 +3534,11 @@ async function saveRegionExits(env = {}, updates = {}) {
     }
   }
   const serialized = JSON.stringify(next);
-  if (env.DB && typeof env.DB.prepare === "function") {
-    try {
-      await env.DB.prepare(
-        "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)"
-      ).run();
-      await env.DB.prepare(
-        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-      ).bind("region_exits", serialized).run();
-      return { backend: "D1", exits: next };
-    } catch {
-    }
+  const putRes = await storagePut(env, "region_exits", serialized);
+  if (putRes.backend) {
+    return { backend: putRes.backend, exits: next };
   }
-  if (env.KV && typeof env.KV.put === "function") {
-    try {
-      await env.KV.put("region_exits", serialized);
-      return { backend: "KV", exits: next };
-    } catch {
-    }
-  }
-  return { backend: "\u5185\u5B58\u4F1A\u8BDD (\u7ED1\u5B9A D1/KV \u53EF\u6C38\u4E45\u4FDD\u5B58)", exits: next };
+  return { backend: "\u5185\u5B58\u4F1A\u8BDD (\u7ED1\u5B9A KV/D1/R2 \u6216\u914D\u7F6E Upstash \u53EF\u6C38\u4E45\u4FDD\u5B58)", exits: next };
 }
 function parseRegionExitSpec(rawSpec) {
   if (!rawSpec || typeof rawSpec !== "string") {
@@ -3143,18 +3689,12 @@ async function loadRuntimeSettings(env = {}) {
     tlsMode: normalizeTlsMode(env.TLS_MODE || env.SSL_MODE || "auto")
   };
   let persisted = null;
-  if (env.DB && typeof env.DB.prepare === "function") {
+  const stored = await storageGet(env, "runtime_settings");
+  if (stored.found && stored.value) {
     try {
-      const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind("runtime_settings").first();
-      if (row && row.value) persisted = JSON.parse(String(row.value));
+      persisted = JSON.parse(stored.value);
     } catch {
-    }
-  }
-  if (!persisted && env.KV && typeof env.KV.get === "function") {
-    try {
-      const raw = await env.KV.get("runtime_settings");
-      if (raw) persisted = JSON.parse(raw);
-    } catch {
+      persisted = null;
     }
   }
   if (!persisted && Object.keys(memoryRuntimeSettings).length > 0) {
@@ -3214,26 +3754,11 @@ async function saveRuntimeSettings(env = {}, updates = {}) {
     memoryRuntimeSettings[k] = Array.isArray(next[k]) ? [...next[k]] : next[k];
   }
   const serialized = JSON.stringify(next);
-  if (env.DB && typeof env.DB.prepare === "function") {
-    try {
-      await env.DB.prepare(
-        "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)"
-      ).run();
-      await env.DB.prepare(
-        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-      ).bind("runtime_settings", serialized).run();
-      return { backend: "D1", settings: next };
-    } catch {
-    }
+  const putRes = await storagePut(env, "runtime_settings", serialized);
+  if (putRes.backend) {
+    return { backend: putRes.backend, settings: next };
   }
-  if (env.KV && typeof env.KV.put === "function") {
-    try {
-      await env.KV.put("runtime_settings", serialized);
-      return { backend: "KV", settings: next };
-    } catch {
-    }
-  }
-  return { backend: "\u5185\u5B58\u4F1A\u8BDD (\u7ED1\u5B9A KV/D1 \u53EF\u6C38\u4E45\u4FDD\u5B58)", settings: next };
+  return { backend: "\u5185\u5B58\u4F1A\u8BDD (\u7ED1\u5B9A KV/D1/R2 \u6216\u914D\u7F6E Upstash \u53EF\u6C38\u4E45\u4FDD\u5B58)", settings: next };
 }
 var MAX_WARP_HISTORY = 30;
 var memoryWarpHistory = [];
@@ -3318,49 +3843,26 @@ async function persistWarpHistory(env = {}, items = []) {
   const clean = mergeWarpHistoryLists(items, []);
   memoryWarpHistory = clean;
   const serialized = JSON.stringify(clean);
-  if (env.DB && typeof env.DB.prepare === "function") {
-    try {
-      await env.DB.prepare(
-        "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)"
-      ).run();
-      await env.DB.prepare(
-        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-      ).bind("warp_history", serialized).run();
-      return { backend: "D1", persistent: true, items: clean };
-    } catch {
-    }
+  const putRes = await storagePut(env, "warp_history", serialized);
+  if (putRes.backend) {
+    return { backend: putRes.backend, persistent: true, items: clean };
   }
-  if (env.KV && typeof env.KV.put === "function") {
-    try {
-      await env.KV.put("warp_history", serialized);
-      return { backend: "KV", persistent: true, items: clean };
-    } catch {
-    }
-  }
-  return { backend: "\u5185\u5B58\u4F1A\u8BDD (\u672A\u7ED1\u5B9A KV/D1\uFF0C\u4EC5\u5F53\u524D\u4F1A\u8BDD\u4E0E\u672C\u5730\u7F13\u5B58)", persistent: false, items: clean };
+  return { backend: "\u5185\u5B58\u4F1A\u8BDD (\u672A\u7ED1\u5B9A KV/D1/R2\uFF0C\u4EC5\u5F53\u524D\u4F1A\u8BDD\u4E0E\u672C\u5730\u7F13\u5B58)", persistent: false, items: clean };
 }
 async function loadWarpHistory(env = {}) {
   let rawList = null;
-  let backend = "\u5185\u5B58\u4F1A\u8BDD (\u672A\u7ED1\u5B9A KV/D1)";
+  let backend = "\u5185\u5B58\u4F1A\u8BDD (\u672A\u7ED1\u5B9A KV/D1/R2)";
   let persistent = false;
-  if (env.DB && typeof env.DB.prepare === "function") {
-    try {
-      const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind("warp_history").first();
-      backend = "D1";
-      persistent = true;
-      if (row && row.value) rawList = JSON.parse(String(row.value));
-    } catch {
-    }
-  }
-  if (!rawList && env.KV && typeof env.KV.get === "function") {
-    try {
-      const raw = await env.KV.get("warp_history");
-      if (!persistent) {
-        backend = "KV";
-        persistent = true;
+  const stored = await storageGet(env, "warp_history");
+  if (stored.persistent) {
+    backend = stored.backend || backend;
+    persistent = true;
+    if (stored.found && stored.value) {
+      try {
+        rawList = JSON.parse(stored.value);
+      } catch {
+        rawList = null;
       }
-      if (raw) rawList = JSON.parse(raw);
-    } catch {
     }
   }
   if (!persistent && !rawList && memoryWarpHistory.length > 0) {
@@ -3393,84 +3895,87 @@ async function syncWarpHistory(env = {}, clientItems = []) {
   const merged = mergeWarpHistoryLists(current.items, Array.isArray(clientItems) ? clientItems : []);
   return persistWarpHistory(env, merged);
 }
-async function checkStorageHealth(env = {}, platform = "cloudflare") {
-  const isDiskKv = Boolean(env.KV_FILE || env.DATA_DIR || platform === "docker");
-  const checkKv = async () => {
-    if (!env.KV || typeof env.KV.get !== "function") {
-      return {
-        bound: false,
-        ok: false,
-        state: "unbound",
-        kind: isDiskKv ? "\u78C1\u76D8 KV" : "KV \u5B58\u50A8",
-        latencyMs: null,
-        label: "\u672A\u7ED1\u5B9A\uFF08\u4F7F\u7528\u73AF\u5883\u53D8\u91CF/\u5185\u5B58\uFF09"
-      };
-    }
-    const startedAt = Date.now();
-    try {
-      await env.KV.get("__health_check__");
-      const latencyMs = Math.max(0, Date.now() - startedAt);
-      return {
-        bound: true,
-        ok: true,
-        state: "connected",
-        kind: isDiskKv ? "\u78C1\u76D8 KV" : "KV \u5B58\u50A8",
-        latencyMs,
-        label: `${isDiskKv ? "\u78C1\u76D8 KV" : "KV"} \u5DF2\u8FDE\u63A5 (${latencyMs}ms)`
-      };
-    } catch (err) {
-      return {
-        bound: true,
-        ok: false,
-        state: "error",
-        kind: isDiskKv ? "\u78C1\u76D8 KV" : "KV \u5B58\u50A8",
-        latencyMs: Math.max(0, Date.now() - startedAt),
-        error: String(err?.message || err),
-        label: `KV \u8FDE\u63A5\u5F02\u5E38: ${String(err?.message || err).slice(0, 60)}`
-      };
-    }
-  };
-  const checkDb = async () => {
-    if (!env.DB || typeof env.DB.prepare !== "function") {
-      return {
-        bound: false,
-        ok: false,
-        state: "unbound",
-        kind: "D1 \u6570\u636E\u5E93",
-        latencyMs: null,
-        label: "\u672A\u7ED1\u5B9A\uFF08\u53EF\u9009\uFF09"
-      };
-    }
-    const startedAt = Date.now();
-    try {
-      await env.DB.prepare("SELECT 1 AS ok").first();
-      const latencyMs = Math.max(0, Date.now() - startedAt);
-      return {
-        bound: true,
-        ok: true,
-        state: "connected",
-        kind: "D1 \u6570\u636E\u5E93",
-        latencyMs,
-        label: `D1 \u6570\u636E\u5E93\u5DF2\u8FDE\u63A5 (${latencyMs}ms)`
-      };
-    } catch (err) {
-      return {
-        bound: true,
-        ok: false,
-        state: "error",
-        kind: "D1 \u6570\u636E\u5E93",
-        latencyMs: Math.max(0, Date.now() - startedAt),
-        error: String(err?.message || err),
-        label: `\u6570\u636E\u5E93\u8FDE\u63A5\u5F02\u5E38: ${String(err?.message || err).slice(0, 60)}`
-      };
-    }
-  };
-  const [kv, db] = await Promise.all([checkKv(), checkDb()]);
+var MAX_VPS_WG_PEERS = 50;
+var memoryVpsWgState = null;
+function sanitizeWgKeyString(val) {
+  const s = String(val || "").trim();
+  return /^[A-Za-z0-9+/=_-]{32,128}$/.test(s) ? s : "";
+}
+function sanitizeVpsWgPeer(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = String(raw.id || "").trim();
+  const publicKey = sanitizeWgKeyString(raw.publicKey);
+  const v4 = String(raw.v4 || "").trim();
+  const v6 = String(raw.v6 || "").trim();
+  if (!/^[A-Za-z0-9_-]{4,64}$/.test(id) || !publicKey || !v4) return null;
+  const hostOctet = Number(raw.hostOctet);
   return {
-    kv,
-    db,
-    checkedAt: (/* @__PURE__ */ new Date()).toISOString()
+    id,
+    name: String(raw.name || `peer-${id}`).trim().replace(/[\r\n]/g, "").slice(0, 40),
+    publicKey,
+    presharedKey: sanitizeWgKeyString(raw.presharedKey),
+    v4: v4.slice(0, 32),
+    v6: v6.slice(0, 64),
+    hostOctet: Number.isInteger(hostOctet) && hostOctet >= 2 && hostOctet <= 254 ? hostOctet : 0,
+    createdAt: raw.createdAt && !Number.isNaN(Date.parse(raw.createdAt)) ? new Date(raw.createdAt).toISOString() : (/* @__PURE__ */ new Date()).toISOString()
   };
+}
+function normalizeVpsWgState(raw = {}, env = {}) {
+  const portCandidate = Number(raw?.listenPort || env.VPS_WG_PORT || 51820);
+  const listenPort = Number.isInteger(portCandidate) && portCandidate >= 1 && portCandidate <= 65535 ? portCandidate : 51820;
+  const envPub = sanitizeWgKeyString(env.VPS_WG_PUBLIC_KEY || "");
+  const envPriv = sanitizeWgKeyString(env.VPS_WG_PRIVATE_KEY || "");
+  const serverPublicKey = envPub || sanitizeWgKeyString(raw?.serverPublicKey);
+  const serverPrivateKey = envPriv || sanitizeWgKeyString(raw?.serverPrivateKey);
+  const endpointHost = sanitizeDomainInput(raw?.endpointHost || env.VPS_WG_ENDPOINT || "");
+  const peers = Array.isArray(raw?.peers) ? raw.peers.map(sanitizeVpsWgPeer).filter(Boolean).slice(0, MAX_VPS_WG_PEERS) : [];
+  return {
+    serverPublicKey,
+    serverPrivateKey,
+    listenPort,
+    endpointHost,
+    subnetV4: "10.66.66.1/24",
+    subnetV6: "fd66:66:66::1/64",
+    peers
+  };
+}
+async function loadVpsWgState(env = {}) {
+  let rawState = null;
+  let backend = "\u5185\u5B58\u4F1A\u8BDD (\u672A\u7ED1\u5B9A KV/D1/R2)";
+  let persistent = false;
+  const stored = await storageGet(env, "vps_wg_state");
+  if (stored.persistent) {
+    backend = stored.backend || backend;
+    persistent = true;
+    if (stored.found && stored.value) {
+      try {
+        rawState = JSON.parse(stored.value);
+      } catch {
+        rawState = null;
+      }
+    }
+  }
+  if (!persistent && !rawState && memoryVpsWgState) {
+    rawState = memoryVpsWgState;
+  }
+  return {
+    backend,
+    persistent,
+    state: normalizeVpsWgState(rawState || {}, env)
+  };
+}
+async function saveVpsWgState(env = {}, nextState = {}) {
+  const clean = normalizeVpsWgState(nextState, env);
+  memoryVpsWgState = clean;
+  const serialized = JSON.stringify(clean);
+  const putRes = await storagePut(env, "vps_wg_state", serialized);
+  if (putRes.backend) {
+    return { backend: putRes.backend, persistent: true, state: clean };
+  }
+  return { backend: "\u5185\u5B58\u4F1A\u8BDD (\u7ED1\u5B9A KV/R2/Docker /data \u5377\u53EF\u6C38\u4E45\u4FDD\u5B58)", persistent: false, state: clean };
+}
+async function checkStorageHealth(env = {}, platform = "cloudflare") {
+  return checkAllStorageHealth(env, platform);
 }
 
 // src/proxy-handler.js
@@ -3526,6 +4031,26 @@ function selectSmartNonAvoidedExit(regionExits = {}, avoidRegions = []) {
     return spec;
   }
   return "";
+}
+var trojanHashCache = /* @__PURE__ */ new Map();
+var ssSpecsCache = /* @__PURE__ */ new Map();
+function getCachedTrojanHashes(passwords) {
+  const key = passwords.join("\0");
+  const cached = trojanHashCache.get(key);
+  if (cached) return cached;
+  const hashes = [...new Set(passwords.filter(Boolean).map((pw) => sha224Hex(pw)))];
+  if (trojanHashCache.size >= 32) trojanHashCache.clear();
+  trojanHashCache.set(key, hashes);
+  return hashes;
+}
+function getCachedSsSpecs(passwords) {
+  const key = passwords.join("\0");
+  const cached = ssSpecsCache.get(key);
+  if (cached) return cached;
+  const specs = buildShadowsocksKeySpecs(passwords);
+  if (ssSpecsCache.size >= 32) ssSpecsCache.clear();
+  ssSpecsCache.set(key, specs);
+  return specs;
 }
 function createProxyRuntime(connectFn, udpConnectFn = null) {
   async function probeRegionEgress({
@@ -3597,9 +4122,9 @@ function createProxyRuntime(connectFn, udpConnectFn = null) {
     }
     const regionSpec = parseRegionExitSpec(rawRegionSpec);
     const trojanPasswords = Array.isArray(baseOpts.trojanPasswords) && baseOpts.trojanPasswords.length ? baseOpts.trojanPasswords : [expectedUUID].filter(Boolean);
-    const expectedTrojanHashes = [...new Set(trojanPasswords.filter(Boolean).map((pw) => sha224Hex(pw)))];
+    const expectedTrojanHashes = getCachedTrojanHashes(trojanPasswords);
     const ssPasswords = Array.isArray(baseOpts.ssPasswords) && baseOpts.ssPasswords.length ? baseOpts.ssPasswords : trojanPasswords;
-    const ssSpecs = buildShadowsocksKeySpecs(ssPasswords);
+    const ssSpecs = getCachedSsSpecs(ssPasswords);
     const opts = {
       proxyIP: overrides.proxyIP || baseOpts.proxyIP || "",
       upstreamProxy: overrides.upstreamProxy || baseOpts.upstreamProxy || "",
@@ -3866,11 +4391,16 @@ function buildRegionWsPath(baseWsPath, regionCode, strictRegion = false, extraOp
   return finalQuery ? `${path}?${finalQuery}` : path;
 }
 function toBase64(str) {
-  if (typeof btoa === "function") {
-    return btoa(unescape(encodeURIComponent(str)));
-  }
   if (typeof globalThis.Buffer !== "undefined") {
-    return globalThis.Buffer.from(str).toString("base64");
+    return globalThis.Buffer.from(String(str ?? ""), "utf8").toString("base64");
+  }
+  if (typeof btoa === "function") {
+    const bytes = new TextEncoder().encode(String(str ?? ""));
+    let binary = "";
+    for (let i = 0; i < bytes.length; i++) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary);
   }
   return "";
 }
@@ -3998,12 +4528,17 @@ function resolveCdnProviderConfigs(cfg) {
   const mode = normalizeCdnMode(cfg.cdn || cfg.cdnMode || "cloudflare");
   const cfHost = sanitizeDomainInput(cfg.host) || cfg.host;
   const cfEndpoints = resolveEndpoints(cfg);
-  const txDomain = sanitizeDomainInput(cfg.tencentDomain) || cfHost;
+  const txDomainRaw = sanitizeDomainInput(cfg.tencentDomain);
+  const txDomain = txDomainRaw || cfHost;
   const txParsed = parsePreferred(cfg.tencentPreferredIPs || cfg.tencentPreferred || "");
+  const txConfigured = Boolean(txDomainRaw || txParsed.length);
   const txEndpoints = txParsed.length ? txParsed : [{ addr: txDomain, port: 443, note: "\u817E\u8BAF\u4E91CDN/EdgeOne", tag: "best" }];
-  const aliDomain = sanitizeDomainInput(cfg.aliyunDomain) || cfHost;
+  const aliDomainRaw = sanitizeDomainInput(cfg.aliyunDomain);
+  const aliDomain = aliDomainRaw || cfHost;
   const aliParsed = parsePreferred(cfg.aliyunPreferredIPs || cfg.aliyunPreferred || "");
+  const aliConfigured = Boolean(aliDomainRaw || aliParsed.length);
   const aliEndpoints = aliParsed.length ? aliParsed : [{ addr: aliDomain, port: 443, note: "\u963F\u91CC\u4E91CDN/ESA", tag: "best" }];
+  const cfIsDirect = /^(?:direct|host)$/i.test(String(cfg.preferred || "").trim()) || Boolean(cfg.autoDirect && !parsePreferred(cfg.preferred).length && !cfg.randomPreferred);
   const allDefs = {
     cloudflare: {
       provider: "cloudflare",
@@ -4011,6 +4546,8 @@ function resolveCdnProviderConfigs(cfg) {
       prefixTag: "",
       host: cfHost,
       endpoints: cfEndpoints,
+      configured: true,
+      isDirect: cfIsDirect,
       omitEarlyData: Boolean(cfg.disableEarlyData)
     },
     tencent: {
@@ -4019,6 +4556,8 @@ function resolveCdnProviderConfigs(cfg) {
       prefixTag: "\u817E\u8BAF\u4E91-",
       host: txDomain,
       endpoints: txEndpoints,
+      configured: txConfigured,
+      isDirect: false,
       omitEarlyData: true
     },
     aliyun: {
@@ -4027,6 +4566,8 @@ function resolveCdnProviderConfigs(cfg) {
       prefixTag: "\u963F\u91CC\u4E91-",
       host: aliDomain,
       endpoints: aliEndpoints,
+      configured: aliConfigured,
+      isDirect: false,
       omitEarlyData: true
     }
   };
@@ -4080,11 +4621,14 @@ function buildNodes(cfg) {
       const indexStr = String(i + 1).padStart(2, "0");
       const landingTag = exitRaw ? `\u72EC\u7ACB\u843D\u5730:${exitSpec.kind.toUpperCase()}` : p.note;
       const nodeWsPath = makeWsPath(region.code, exitRaw);
+      const cdnRole = !prov.configured ? "unconfigured-fallback" : prov.isDirect ? "origin-direct" : p.addr !== provHost ? "cdn-preferred-ip" : "cdn-domain-direct";
       const vlessName = `\u5317\u6781\u72D0-${prov.prefixTag}${indexStr}-${region.flag}${region.name}-${landingTag}`;
       vless.push({
         type: "vless",
         cdn: prov.provider,
         cdnLabel: prov.label,
+        cdnConfigured: prov.configured,
+        cdnRole,
         sniHost: provHost,
         omitEarlyData: prov.omitEarlyData,
         enableEch: tls && enableEch,
@@ -4116,6 +4660,8 @@ function buildNodes(cfg) {
         type: "ss",
         cdn: prov.provider,
         cdnLabel: prov.label,
+        cdnConfigured: prov.configured,
+        cdnRole,
         sniHost: provHost,
         omitEarlyData: prov.omitEarlyData,
         method: ssMethod,
@@ -4218,6 +4764,16 @@ function buildNodes(cfg) {
     }
   }
   const empty = [];
+  const cdnSummary = providers.map((prov) => ({
+    provider: prov.provider,
+    label: prov.label,
+    host: prov.host,
+    configured: prov.configured,
+    isDirect: prov.isDirect,
+    omitEarlyData: prov.omitEarlyData,
+    endpointCount: prov.endpoints.length,
+    separatedEdgeCount: prov.endpoints.filter((e) => e.addr && e.addr !== prov.host).length
+  }));
   return {
     vless,
     vmess: empty,
@@ -4228,7 +4784,8 @@ function buildNodes(cfg) {
     wireguard: empty,
     hysteria2: empty,
     tuic: empty,
-    items: vless
+    items: vless,
+    cdnSummary
   };
 }
 function buildShadowsocksNodes(cfg) {
@@ -4856,43 +5413,13 @@ function buildXrayVisionTemplate({ uuid, domain = "your-vps-domain.example.com" 
 // src/auth.js
 var COOKIE_NAME = "bjh_session";
 async function resolvePassword(env) {
-  if (env.DB && typeof env.DB.prepare === "function") {
-    try {
-      const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind("password").first();
-      if (row && row.value) return String(row.value);
-    } catch {
-    }
-  }
-  if (env.KV && typeof env.KV.get === "function") {
-    try {
-      const v = await env.KV.get("password");
-      if (v) return v;
-    } catch {
-    }
-  }
+  const stored = await storageGet(env, "password");
+  if (stored.found && stored.value) return stored.value;
   return env.PASSWORD || "";
 }
 async function savePassword(env, password) {
-  if (env.DB && typeof env.DB.prepare === "function") {
-    try {
-      await env.DB.prepare(
-        "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)"
-      ).run();
-      await env.DB.prepare(
-        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-      ).bind("password", password).run();
-      return "D1";
-    } catch {
-    }
-  }
-  if (env.KV && typeof env.KV.put === "function") {
-    try {
-      await env.KV.put("password", password);
-      return "KV";
-    } catch {
-    }
-  }
-  return null;
+  const result = await storagePut(env, "password", password);
+  return result.backend || null;
 }
 async function hmac(secret, data) {
   const key = await crypto.subtle.importKey(
@@ -4935,7 +5462,7 @@ var loginAttempts = /* @__PURE__ */ new Map();
 var MAX_LOGIN_FAILURES = 8;
 var LOGIN_WINDOW_MS = 10 * 60 * 1e3;
 function getClientIp(request) {
-  return request.headers.get("cf-connecting-ip") || (request.headers.get("x-forwarded-for") || "").split(",")[0].trim() || "unknown";
+  return request.headers.get("cf-connecting-ip") || request.headers.get("eo-connecting-ip") || request.headers.get("ali-cdn-real-ip") || request.headers.get("x-real-ip") || (request.headers.get("x-forwarded-for") || "").split(",")[0].trim() || "unknown";
 }
 function isLoginRateLimited(clientIp) {
   const rec = loginAttempts.get(clientIp);
@@ -7537,8 +8064,9 @@ function panelPage({
   serverEpochMs = Date.now(),
   antiDetection = {},
   platform = "cloudflare",
-  tcpSupported = platform !== "vercel",
-  udpRelaySupported = false
+  tcpSupported = platform !== "vercel" && platform !== "esa",
+  udpRelaySupported = false,
+  cdnContext = {}
 }) {
   const effectiveHost = String(host || reqHost || "");
   const isDefaultWorkersDomain = /\.(?:workers\.dev|pages\.dev)$/i.test(effectiveHost);
@@ -7547,12 +8075,23 @@ function panelPage({
   const defaultPreferredText = DEFAULT_PREFERRED.map((p) => `${p.addr}:${p.port}#${p.note}`).join("\n");
   const kvHealth = storageHealth?.kv || { bound: false, ok: false, state: "unbound", kind: "KV \u5B58\u50A8", label: "\u672A\u7ED1\u5B9A\uFF08\u4F7F\u7528\u73AF\u5883\u53D8\u91CF/\u5185\u5B58\uFF09" };
   const dbHealth = storageHealth?.db || { bound: false, ok: false, state: "unbound", kind: "D1 \u6570\u636E\u5E93", label: "\u672A\u7ED1\u5B9A\uFF08\u53EF\u9009\uFF09" };
+  const r2Health = storageHealth?.r2 || { bound: false, ok: false, state: "unbound", kind: "R2 / \u5BF9\u8C61\u5B58\u50A8\u6876", label: "\u672A\u7ED1\u5B9A\uFF08\u652F\u6301 JSON \u5907\u4EFD/\u5BFC\u51FA\uFF09" };
+  const upstashHealth = storageHealth?.upstash || { bound: false, ok: false, state: "unbound", kind: "Upstash Redis REST", label: "\u672A\u914D\u7F6E\uFF08\u53EF\u9009\uFF0C\u8DE8\u5E73\u53F0\u901A\u7528\uFF09" };
+  const extKvHealth = storageHealth?.externalKv || { bound: false, ok: false, state: "unbound", kind: "\u5916\u90E8 REST KV", label: "\u672A\u914D\u7F6E\uFF08\u53EF\u9009\uFF0C\u652F\u6301\u81EA\u5EFA KV API\uFF09" };
   const healthDotClass = (h) => h?.state === "connected" ? "dot-ok" : h?.state === "error" ? "dot-err" : "dot-idle";
   const activeTimezone = runtimeSettings.timezone || "";
   const resolvedTz = resolveEffectiveTimezone(activeTimezone, runtimeSettings.warpRegion || "");
   const tlsModeVal = runtimeSettings.tlsMode || "auto";
   const tlsStatusText = tlsDiagnostics?.mismatchWarning ? `\u26A0\uFE0F ${tlsDiagnostics.mismatchWarning}` : `\u2705 ${tlsDiagnostics?.directTls === false ? `\u660E\u6587 HTTP/WS (\u7AEF\u53E3 ${tlsDiagnostics?.directPort || 80})` : `TLS 1.3 (\u7AEF\u53E3 ${tlsDiagnostics?.directPort || 443})`} \xB7 \u63A2\u6D4B\u6E90\u534F\u8BAE: ${String(tlsDiagnostics?.detectedProto || "https").toUpperCase()}`;
   const routeStatusText = routeDiagnostics?.ok !== false ? `\u2705 \u8DEF\u7531\u65E0\u51B2\u7A81 (\u7BA1\u7406\u524D\u7F00: ${routeDiagnostics?.adminBase || base || "/"} \xB7 WS\u524D\u7F00: ${routeDiagnostics?.wsPrefix || "/"})` : `\u26A0\uFE0F ${(routeDiagnostics.warnings || []).join("\uFF1B")}`;
+  const cdnInitText = (() => {
+    const label = cdnContext?.label || "\u76F4\u8FDE\u6E90\u7AD9\uFF08\u672A\u68C0\u6D4B\u5230 CDN \u56DE\u6E90\u5934\uFF09";
+    const parts = [cdnContext?.viaCdn ? `\u{1F7E2} \u5F53\u524D\u8BF7\u6C42\u5DF2\u547D\u4E2D CDN\uFF1A${label}` : `\u26AA \u5F53\u524D\u8BF7\u6C42\uFF1A${label}`];
+    if (cdnContext?.pop) parts.push(`POP: ${cdnContext.pop}`);
+    if (cdnContext?.clientIpHeader) parts.push(`\u771F\u5B9EIP\u5934: ${cdnContext.clientIpHeader}`);
+    if (cdnContext?.traceHeader) parts.push(`\u94FE\u8DEF\u8FFD\u8E2A: ${cdnContext.traceHeader}`);
+    return parts.join(" \xB7 ");
+  })();
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -7711,7 +8250,7 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
     </summary>
     <div class="collapsible-body">
       <div class="sub-bar" style="margin-top:0;margin-bottom:12px;">
-        <button class="btn-sm" type="button" onclick="refreshStorageHealth()">\u{1F504} \u5237\u65B0 KV / \u6570\u636E\u5E93\u72B6\u6001</button>
+        <button class="btn-sm" type="button" onclick="refreshStorageHealth()">\u{1F504} \u5237\u65B0 KV / \u6570\u636E\u5E93 / \u5B58\u50A8\u6876\u72B6\u6001</button>
       </div>
       <div class="meta-grid">
         <div class="meta-item">
@@ -7723,7 +8262,7 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
           <div class="meta-value">${escapeHtml(host)}</div>
         </div>
         <div class="meta-item">
-          <div class="meta-label">KV / \u6570\u636E\u5E93\u771F\u5B9E\u8FDE\u63A5\u72B6\u6001</div>
+          <div class="meta-label">KV / \u6570\u636E\u5E93 / \u5BF9\u8C61\u5B58\u50A8\u6876\u771F\u5B9E\u8FDE\u63A5\u72B6\u6001</div>
           <div class="meta-value" style="font-family:inherit;display:flex;flex-direction:column;gap:6px;">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
               <span class="status-dot ${healthDotClass(kvHealth)}" id="kvStatusDot" style="margin-right:2px;"></span>
@@ -7734,6 +8273,21 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
               <span class="status-dot ${healthDotClass(dbHealth)}" id="dbStatusDot" style="margin-right:2px;"></span>
               <span style="font-weight:600;font-size:12px;">\u6570\u636E\u5E93\uFF1A</span>
               <span id="dbStatusText" style="font-size:12px;color:${dbHealth.state === "connected" ? "var(--green)" : dbHealth.state === "error" ? "var(--red)" : "var(--muted)"};">${escapeHtml(dbHealth.label)}</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span class="status-dot ${healthDotClass(r2Health)}" id="r2StatusDot" style="margin-right:2px;"></span>
+              <span style="font-weight:600;font-size:12px;">\u5BF9\u8C61\u5B58\u50A8\u6876\uFF1A</span>
+              <span id="r2StatusText" style="font-size:12px;color:${r2Health.state === "connected" ? "var(--green)" : r2Health.state === "error" ? "var(--red)" : "var(--muted)"};">${escapeHtml(r2Health.label)}</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span class="status-dot ${healthDotClass(upstashHealth)}" id="upstashStatusDot" style="margin-right:2px;"></span>
+              <span style="font-weight:600;font-size:12px;">Upstash Redis\uFF1A</span>
+              <span id="upstashStatusText" style="font-size:12px;color:${upstashHealth.state === "connected" ? "var(--green)" : upstashHealth.state === "error" ? "var(--red)" : "var(--muted)"};">${escapeHtml(upstashHealth.label)}</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span class="status-dot ${healthDotClass(extKvHealth)}" id="extKvStatusDot" style="margin-right:2px;"></span>
+              <span style="font-weight:600;font-size:12px;">\u5916\u90E8 REST KV\uFF1A</span>
+              <span id="extKvStatusText" style="font-size:12px;color:${extKvHealth.state === "connected" ? "var(--green)" : extKvHealth.state === "error" ? "var(--red)" : "var(--muted)"};">${escapeHtml(extKvHealth.label)}</span>
             </div>
           </div>
         </div>
@@ -7827,11 +8381,11 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
       <div id="nodeList" class="node-list">\u52A0\u8F7D\u4E2D\u2026</div>
       <div class="meta-item" style="margin-top:12px;border-color:${tcpSupported ? "rgba(16,185,129,0.45)" : "rgba(245,158,11,0.5)"};">
         <div class="meta-label" style="color:${tcpSupported ? "var(--green)" : "var(--yellow)"};">
-          ${tcpSupported ? `\u2705 \u5F53\u524D\u5E73\u53F0 (${escapeHtml(String(platform).toUpperCase())}) \u652F\u6301\u4EA7\u751F\u6709\u6548 TCP \u771F\u8FDE\u63A5\u8282\u70B9` : "\u26A0\uFE0F \u5F53\u524D\u4E3A Vercel Serverless\uFF1A\u4EC5\u6258\u7BA1\u9762\u677F\u4E0E\u8BA2\u9605\uFF0C\u4E0D\u652F\u6301\u5165\u7AD9 TCP/WS \u96A7\u9053"}
+          ${tcpSupported ? `\u2705 \u5F53\u524D\u5E73\u53F0 (${escapeHtml(String(platform).toUpperCase())}) \u652F\u6301\u4EA7\u751F\u6709\u6548 TCP \u771F\u8FDE\u63A5\u8282\u70B9` : platform === "esa" ? "\u26A0\uFE0F \u5F53\u524D\u4E3A\u963F\u91CC\u4E91 ESA \u8FB9\u7F18\u51FD\u6570\uFF1A\u4EC5\u6258\u7BA1\u9762\u677F\u3001\u8BA2\u9605\u4E0E\u591A\u4E91\u5B58\u50A8\uFF0C\u4E0D\u652F\u6301 cloudflare:sockets \u539F\u59CB TCP \u51FA\u7AD9\u4EE3\u7406" : "\u26A0\uFE0F \u5F53\u524D\u4E3A Vercel Serverless\uFF1A\u4EC5\u6258\u7BA1\u9762\u677F\u4E0E\u8BA2\u9605\uFF0C\u4E0D\u652F\u6301\u5165\u7AD9 TCP/WS \u96A7\u9053"}
         </div>
         <div style="font-size:12px;color:var(--muted);line-height:1.65;">
           \u2022 <strong>\u652F\u6301\u4EA7\u751F\u6709\u6548 TCP \u8282\u70B9\u7684\u5E73\u53F0\uFF1A</strong><strong>Cloudflare Workers / Pages</strong>\u3001<strong>Docker / \u72EC\u7ACB VPS</strong>\u3001<strong>cloady.io / ClawCloud / Zeabur / Koyeb</strong>\u3001<strong>Render / Railway / Fly.io</strong>\u3001<strong>\u72EC\u89D2\u9CB8\u7B49 Node.js \u5BB9\u5668\u5E73\u53F0</strong>\uFF08\u975E CF \u5E73\u53F0\u672A\u8BBE\u7F6E <code>PREFERRED_IPS</code> \u65F6\u4F1A\u81EA\u52A8\u5207\u4E3A <code>direct</code> \u76F4\u8FDE\u672C\u673A\u57DF\u540D/IP\uFF0C\u907F\u514D\u8BEF\u8FDE CF Anycast \u5BFC\u81F4\u65E0\u771F\u8FDE\u63A5\uFF09\u3002<br>
-          \u2022 \u9ED8\u8BA4\u5DF2\u4E3A VLESS / Shadowsocks \u5185\u7F6E <strong>10 \u4E2A Cloudflare \u4F18\u9009 IP</strong>\uFF08\u5F00\u542F\u4E0A\u65B9\u300C\u968F\u673A\u4F18\u9009\u300D\u540E\u6309\u8FD0\u8425\u5546\u52A8\u6001\u4E0B\u53D1\uFF09\u3002\u5982\u9700\u5207\u6362\u5355\u4E2A\u56FD\u5BB6\u7684\u771F\u5B9E\u51FA\u7AD9 IP\uFF0C\u8BF7\u524D\u5F80\u300C\u{1F30D} \u56FD\u5BB6\u843D\u5730 IP \u5207\u6362\u300D\u7ED1\u5B9A\u8BE5\u56FD\u51FA\u53E3\u3002
+          \u2022 <strong>Cloudflare Pages \u771F\u8FDE\u63A5 -1 \u6392\u67E5\u6E05\u5355\uFF1A</strong>\u2460 <code>*.pages.dev</code> \u5728\u5927\u9646\u6613\u88AB SNI \u963B\u65AD\uFF0C\u8BF7\u7ED1\u5B9A\u81EA\u5B9A\u4E49\u57DF\u540D\u5E76\u5728\u300C\u5927\u9646\u4F18\u9009\u300D\u586B\u5165 <code>DOMAIN</code>\uFF1B\u2461 \u786E\u8BA4 CF SSL/TLS \u4E3A <strong>Full / Full (Strict)</strong>\uFF08\u52FF\u9009 Flexible\uFF09\uFF1B\u2462 \u672C\u7248\u5DF2\u5C06 DoH \u6539\u4E3A\u7ADE\u901F\u6A21\u5F0F\u5E76\u7F29\u77ED\u6545\u969C\u8F6C\u79FB\u8D85\u65F6\uFF0C\u82E5\u4ECD\u5931\u8D25\u8BF7\u5C1D\u8BD5\u5207\u6362\u4E0B\u65B9 <code>PROXYIP</code>\u3001\u5F00\u542F ECH \u6216\u5173\u95ED <code>?ed=2560</code>\u3002
         </div>
       </div>
     </div>
@@ -7969,6 +8523,21 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
         <button class="btn-sm btn-primary" type="button" onclick="saveChinaSettings()">\u{1F4BE} \u4FDD\u5B58 CDN \u914D\u7F6E\u5E76\u751F\u6210\u8282\u70B9</button>
       </div>
       <p class="help-note" style="margin-top:0;margin-bottom:12px;">\u652F\u6301 VLESS / Shadowsocks \u76F4\u63A5\u751F\u6210\u7ECF\u7531 <strong>\u817E\u8BAF\u4E91 CDN / EdgeOne</strong> \u4E0E <strong>\u963F\u91CC\u4E91 CDN / DCDN / ESA</strong> \u52A0\u901F\u7684\u6709\u6548\u771F\u8FDE\u63A5\u8282\u70B9\u3002\u7A0B\u5E8F\u4F1A\u81EA\u52A8\u5C06\u817E\u8BAF\u4E91\u4E0E\u963F\u91CC\u4E91\u8282\u70B9\u7684 <code>Host/SNI</code> \u6307\u5411\u4E0B\u65B9\u57DF\u540D\uFF0C\u5E76\u81EA\u52A8\u79FB\u9664\u4F1A\u89E6\u53D1\u56FD\u5185 CDN WAF \u62E6\u622A\u7684 <code>?ed=2560</code>\u3002</p>
+      <div class="meta-item" style="margin-bottom:12px;border-color:${cdnContext?.viaCdn ? "rgba(16,185,129,0.45)" : "rgba(156,163,175,0.35)"};">
+        <div class="meta-label">\u5B9E\u65F6 CDN \u56DE\u6E90\u547D\u4E2D\u72B6\u6001\uFF08\u5F53\u524D\u8BF7\u6C42\uFF09</div>
+        <div id="cdnContextStatus" class="meta-value" style="font-family:inherit;line-height:1.6;color:${cdnContext?.viaCdn ? "var(--green)" : "var(--muted)"};">${escapeHtml(cdnInitText)}</div>
+        <div id="cdnSummaryStatus" class="help-note" style="margin-top:6px;">\u8282\u70B9\u751F\u6210\u540E\u5C06\u5728\u6B64\u663E\u793A\u5404 CDN \u63A5\u5165\u6458\u8981\uFF08\u8FB9\u7F18\u5165\u53E3\u5206\u79BB\u6570 / \u56DE\u6E90\u57DF\u540D / ?ed=2560 \u517C\u5BB9\u72B6\u6001\uFF09\u3002</div>
+        <div id="cdnConfigWarning" class="help-note" style="display:none;margin-top:6px;color:var(--yellow);"></div>
+      </div>
+      <div class="meta-item" style="margin-bottom:12px;background:rgba(99,102,241,0.06);border-color:rgba(99,102,241,0.28);">
+        <div class="meta-label">CDN \u5728\u8282\u70B9\u4E2D\u7684 4 \u9879\u771F\u6B63\u4F5C\u7528</div>
+        <ol style="margin:6px 0 0 18px;font-size:12px;line-height:1.75;color:var(--text);">
+          <li><strong>\u5206\u79BB\u63A5\u5165\u5730\u5740\u4E0E\u56DE\u6E90\u57DF\u540D\uFF08Address vs Host/SNI\uFF09</strong>\uFF1A\u5BA2\u6237\u7AEF\u5148\u8FDE\u4F4E\u5EF6\u8FDF CDN \u8FB9\u7F18 IP\uFF08<code>address</code>\uFF09\uFF0CTLS \u63E1\u624B\u4E0E WebSocket \u8BF7\u6C42\u4ECD\u643A\u5E26\u4F60\u7684\u52A0\u901F\u57DF\u540D\uFF08<code>Host/SNI</code>\uFF09\uFF0C\u8BA9\u8FB9\u7F18\u6B63\u786E\u56DE\u6E90\u5230\u672C\u670D\u52A1\u3002</li>
+          <li><strong>\u9690\u85CF\u6E90\u7AD9\u771F\u5B9E IP</strong>\uFF1A\u5916\u90E8\u6D41\u91CF\u4EC5\u63A5\u89E6 CDN \u8FB9\u7F18\u8282\u70B9\uFF0C\u4E0D\u76F4\u63A5\u66B4\u9732\u6E90\u7AD9 VPS \u6216\u5BB9\u5668\u516C\u7F51 IP\uFF0C\u964D\u4F4E\u76F4\u8FDE\u626B\u63CF\u4E0E\u5355\u70B9\u66B4\u9732\u98CE\u9669\u3002</li>
+          <li><strong>\u5C31\u8FD1\u63A5\u5165 POP \u4E0E\u8FD0\u8425\u5546\u4F18\u9009\u7EBF\u8DEF</strong>\uFF1A\u901A\u8FC7\u5C31\u8FD1\u8FB9\u7F18\u8282\u70B9\uFF08\u5982 <code>cf-ray</code> POP\uFF09\u4E0E\u4F18\u9009 IP\uFF0C\u6539\u5584\u8DE8\u7F51\u4E22\u5305\u3001\u7ED5\u8DEF\u548C\u9AD8\u5EF6\u8FDF\u3002</li>
+          <li><strong>\u534F\u8BAE\u3001\u7F13\u5B58\u4E0E\u771F\u5B9E IP \u534F\u540C</strong>\uFF1A\u817E\u8BAF/\u963F\u91CC\u4E91\u8282\u70B9\u81EA\u52A8\u79FB\u9664 <code>?ed=2560</code> \u907F\u514D WAF \u62E6\u622A\uFF1B\u6E90\u7AD9\u81EA\u52A8\u4E0B\u53D1 <code>Cache-Control: no-store</code>\u3001<code>CDN-Cache-Control: no-store</code> \u4E0E <code>X-Accel-Buffering: no</code> \u9632\u6B62 CDN \u7F13\u5B58\u767B\u5F55\u6001/\u8BA2\u9605\u6216\u7F13\u51B2\u957F\u8FDE\u63A5\uFF1B\u670D\u52A1\u7AEF\u8BC6\u522B <code>CF-Connecting-IP</code> / <code>EO-Connecting-IP</code> / <code>Ali-CDN-Real-IP</code> \u7CBE\u51C6\u83B7\u53D6\u771F\u5B9E\u5BA2\u6237\u7AEF IP \u505A\u9650\u6D41\u4E0E\u7F51\u7EDC\u5339\u914D\u3002</li>
+        </ol>
+      </div>
       <div class="meta-item" style="margin-bottom:12px;">
         <div class="meta-label">\u9ED8\u8BA4\u8282\u70B9\u751F\u6210 CDN \u6A21\u5F0F (CDN_MODE)</div>
         <select id="cfgCdnMode" class="btn-sm" style="width:100%;max-width:360px;">
@@ -8418,6 +8987,7 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
         \u2022 <strong>\u72EC\u7ACB VPS / Docker / Docker Compose (+ Caddy / Nginx)</strong>\uFF1A\u2705 \u5B8C\u6574\u652F\u6301 <strong>TCP \u8282\u70B9\u76F4\u8FDE + \u539F\u751F UDP Relay + \u4E00\u952E\u6CE8\u518C VPS WireGuard \u8282\u70B9</strong>\uFF08\u672A\u914D <code>PREFERRED_IPS</code> \u65F6\u81EA\u52A8\u76F4\u8FDE\u539F\u57DF\u540D/IP\uFF0C\u65E0\u9700\u627E PROXYIP\uFF09\u3002<br>
         \u2022 <strong>cloady.io / ClawCloud / Zeabur / Koyeb / Render / Railway / Fly.io</strong>\uFF1A\u2705 \u652F\u6301 <strong>TCP \u8282\u70B9\u76F4\u8FDE</strong>\uFF08\u975E CF \u8BBF\u95EE\u81EA\u52A8\u8D70 <code>direct</code>\uFF1B\u652F\u6301\u7C98\u8D34 Docker \u955C\u50CF\u540D <code>ghcr.io/&lt;\u7528\u6237\u540D&gt;/&lt;\u4ED3\u5E93\u540D&gt;:latest</code> \u4E00\u952E\u8FD0\u884C\uFF0C\u5BB9\u5668 <code>/data</code> \u5DF2\u5F00\u653E\u975E root \u5199\u5165\u6743\u9650\uFF09\u3002<br>
         \u2022 <strong>\u72EC\u89D2\u9CB8\u5E73\u53F0\u7B49\u5C0F\u578B\u670D\u52A1\u5668</strong>\uFF1A\u2705 \u652F\u6301 <strong>TCP \u8282\u70B9\u76F4\u8FDE</strong>\uFF08Node.js 20/22 \u8FD0\u884C <code>npm start</code>\uFF0C\u81EA\u52A8\u5339\u914D\u5206\u914D\u7AEF\u53E3\u4E0E <code>TLS_MODE</code>\uFF09\u3002<br>
+        \u2022 <strong>\u963F\u91CC\u4E91 ESA Pages / \u8FB9\u7F18\u51FD\u6570\uFF08\u5DF2\u4FEE\u590D\u90E8\u7F72\u62A5\u9519\uFF09</strong>\uFF1A\u5DF2\u65B0\u589E\u6839\u76EE\u5F55 <code>esa.jsonc</code> \u4E0E\u65E0 <code>cloudflare:sockets</code> \u4F9D\u8D56\u7684 <code>dist/esa.js</code>\uFF08<code>assets.directory: "./public"</code>\u3001<code>entry: "./dist/esa.js"</code>\uFF09\uFF0C\u5F7B\u5E95\u89E3\u51B3 <code>Both assets and function js file are not found</code> \u62A5\u9519\uFF1B\u56E0 ESA \u8FD0\u884C\u65F6\u4E0D\u652F\u6301\u539F\u59CB TCP \u51FA\u7AD9\u4E14\u514D\u8D39\u7248\u9ED8\u8BA4\u4E0D\u542B WebSocket\uFF0CESA \u9002\u5408\u4F5C\u4E3A\u7BA1\u7406\u9762\u677F\u3001<code>/sub/&lt;UUID&gt;</code> \u8BA2\u9605\u4E2D\u5FC3\u4E0E\u591A\u4E91\u5B58\u50A8\u67A2\u7EBD\uFF0C\u5B9E\u9645\u4EE3\u7406\u96A7\u9053\u8BF7\u914D\u5408 Cloudflare Workers/Pages \u6216 Docker/VPS\u3002<br>
         \u2022 <strong>Vercel Serverless</strong>\uFF1A\u274C <strong>\u4E0D\u652F\u6301\u4EA7\u751F TCP/WS \u4EE3\u7406\u8282\u70B9</strong>\uFF08Serverless \u65E0\u957F\u8FDE\u63A5 WS/UDP\uFF09\uFF0C\u4EC5\u6258\u7BA1\u7BA1\u7406\u9762\u677F\u4E0E <code>/sub/&lt;UUID&gt;</code> \u8BA2\u9605\u4E2D\u5FC3\u3002</p>
         <p style="margin-top:8px;"><strong>\u{1F433} GitHub Actions \u81EA\u52A8\u6784\u5EFA Docker \u955C\u50CF + cloady.io \u4E00\u952E\u7C98\u8D34\u90E8\u7F72\uFF08\u5DF2\u4FEE\u590D\u65E0\u6CD5\u90E8\u7F72\u4E0E\u5DE5\u4F5C\u6D41\u95EE\u9898\uFF09\uFF1A</strong><br>
         1. <strong>\u5DF2\u4FEE\u590D\u5E38\u89C1\u90E8\u7F72\u62A5\u9519\uFF1A</strong><code>docker-compose.yml</code> \u4E0E <code>docker-compose.image.yml</code> \u5DF2\u7EDF\u4E00\u6539\u4E3A\u547D\u540D\u5377 <code>beijihu_data:/data</code>\uFF08\u5E26 <code>driver: local</code>\uFF09\u3001\u79FB\u9664\u786C\u7F16\u7801 <code>container_name</code> \u5E76\u4FEE\u590D <code>image:</code> \u5B57\u9762\u91CF\u89E3\u6790\uFF1B<code>server.mjs</code> \u5DF2\u517C\u5BB9 PaaS \u6CE8\u5165\u7684 <code>HOST</code>/<code>wss</code> \u5934\u4E0E\u53EA\u8BFB\u5377\u56DE\u9000\uFF0C\u5E76\u652F\u6301 <code>SIGTERM</code> \u4F18\u96C5\u9000\u51FA\u3002<br>
@@ -8523,6 +9093,44 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
         <button class="btn-sm btn-primary" type="button" onclick="updatePassword()">\u4FDD\u5B58\u5BC6\u7801</button>
         <div id="passMsg" style="font-size:12px;margin-top:8px;"></div>
       </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>\u{1F5C4}\uFE0F \u591A\u4E91\u5B58\u50A8\u4E2D\u5FC3\uFF1AKV / \u6570\u636E\u5E93 / \u514D\u8D39\u5BF9\u8C61\u5B58\u50A8\u6876\u4E0E\u5907\u4EFD\u6062\u590D</span>
+        <button class="btn-sm" type="button" onclick="refreshStorageHealth()">\u{1F504} \u63A2\u6D4B\u6240\u6709\u5B58\u50A8\u8FDE\u63A5</button>
+      </div>
+      <div style="font-size:12.5px;line-height:1.8;color:var(--text);margin-bottom:14px;">
+        <div class="meta-item" style="margin-bottom:10px;">
+          <div class="meta-label">1. \u63A5\u5165 KV \u5BF9\u8282\u70B9\u6709\u4EC0\u4E48\u4F5C\u7528\uFF1F</div>
+          <div>\u2022 <strong>\u4FDD\u5B58\u7684\u662F\u63A7\u5236\u9762\u677F\u6570\u636E\uFF0C\u4E0D\u8D70\u4EE3\u7406\u6D41\u91CF\uFF1A</strong>KV / \u6570\u636E\u5E93 / \u5BF9\u8C61\u5B58\u50A8\u6876\u7528\u6765\u6301\u4E45\u5316\u7BA1\u7406\u5BC6\u7801\u3001\u5168\u5C40 <code>PROXYIP</code>\u300112 \u4E2A\u56FD\u5BB6\u843D\u5730 IP\u3001WARP \u5386\u53F2\u8BB0\u5F55\u548C VPS WireGuard \u8282\u70B9\u8868\u3002<br>
+          \u2022 <strong>\u4E0D\u4F1A\u76F4\u63A5\u63D0\u5347\u8282\u70B9\u901F\u5EA6\u6216\u6539\u53D8\u5EF6\u8FDF\uFF1A</strong>\u771F\u8FDE\u63A5\u901F\u5EA6\u548C\u5EF6\u8FDF\u53D6\u51B3\u4E8E\u4F18\u9009 IP\u3001\u81EA\u5B9A\u4E49\u57DF\u540D\u3001<code>PROXYIP</code> \u4E0E\u7F51\u7EDC\u7EBF\u8DEF\uFF1B\u7ED1\u5B9A KV \u7684\u6838\u5FC3\u4EF7\u503C\u662F<strong>\u91CD\u542F/\u66F4\u65B0\u90E8\u7F72/\u6362\u8BBE\u5907\u540E\u914D\u7F6E\u4E0D\u4E22\u5931\uFF0C\u4E14\u652F\u6301\u5728\u7EBF\u4FEE\u6539\u5BC6\u7801</strong>\u3002</div>
+        </div>
+        <div class="meta-grid">
+          <div class="meta-item">
+            <div class="meta-label">2. \u514D\u8D39\u5BF9\u8C61\u5B58\u50A8\u6876\u63A5\u5165\uFF08\u63A8\u8350\uFF09</div>
+            <div style="color:var(--muted);">\u2022 <strong>Cloudflare R2</strong>\uFF08\u6BCF\u6708 <strong>10GB \u514D\u8D39\u3001\u96F6\u51FA\u53E3\u6D41\u91CF\u8D39</strong>\uFF09\uFF1A\u5728 CF \u63A7\u5236\u53F0\u521B\u5EFA Bucket \u540E\uFF0C\u4E8E Pages/Workers \u8BBE\u7F6E \u2192 Bindings \u6DFB\u52A0 R2 \u7ED1\u5B9A\uFF0C\u53D8\u91CF\u540D\u586B <code>BUCKET</code>\uFF08\u6216 <code>R2</code>\uFF09\uFF0C\u5373\u53EF\u81EA\u52A8\u6301\u4E45\u5316\u5E76\u652F\u6301\u4E0B\u65B9\u4E00\u952E\u4E91\u7AEF\u5FEB\u7167\u5907\u4EFD/\u6062\u590D\u3002<br>
+            \u2022 \u4EA6\u53EF\u642D\u914D <code>Backblaze B2</code> / <code>\u963F\u91CC\u4E91 OSS</code> \u7B49\u514D\u8D39\u6216\u4F4E\u6210\u672C\u5BF9\u8C61\u5B58\u50A8\u4FDD\u5B58\u5BFC\u51FA\u7684 JSON \u5FEB\u7167\u3002</div>
+          </div>
+          <div class="meta-item">
+            <div class="meta-label">3. \u514D\u8D39\u6570\u636E\u5E93\u4E0E\u8DE8\u5E73\u53F0\u5916\u90E8 KV \u63A5\u5165</div>
+            <div style="color:var(--muted);">\u2022 <strong>Cloudflare D1\uFF08\u539F\u751F\u514D\u8D39 SQL\uFF09</strong>\uFF1A\u5728 CF \u521B\u5EFA D1 \u540E\u7ED1\u5B9A\u53D8\u91CF\u540D <code>DB</code>\uFF0C\u7CFB\u7EDF\u81EA\u52A8\u5EFA\u8868 <code>settings</code>\uFF08\u4F18\u5148\u7EA7\u9AD8\u4E8E KV\uFF09\u3002<br>
+            \u2022 <strong>Upstash Redis REST\uFF08\u514D\u8D39\u989D\u5EA6\xB7\u5168\u5E73\u53F0\u901A\u7528\uFF09</strong>\uFF1A\u5728 CF Pages\u3001\u963F\u91CC\u4E91 ESA\u3001Vercel\u3001Docker \u5747\u53EA\u9700\u914D\u7F6E\u73AF\u5883\u53D8\u91CF <code>UPSTASH_REDIS_REST_URL</code> \u4E0E <code>UPSTASH_REDIS_REST_TOKEN</code>\uFF0C\u65E0\u9700\u5E73\u53F0\u7ED1\u5B9A\u5373\u53EF\u8DE8\u4E91\u5171\u4EAB\u72B6\u6001\u3002<br>
+            \u2022 <strong>\u81EA\u5EFA\u5916\u90E8 REST KV</strong>\uFF1A\u914D\u7F6E <code>EXTERNAL_KV_URL</code>\uFF08\u4E0E\u53EF\u9009 <code>EXTERNAL_KV_TOKEN</code>\uFF09\uFF0C\u652F\u6301\u6807\u51C6 <code>GET/PUT /:key</code>\u3002\u6240\u6709\u51ED\u636E\u4EC5\u7559\u5B58\u5728\u670D\u52A1\u7AEF\u73AF\u5883\u53D8\u91CF\u4E2D\u3002</div>
+          </div>
+        </div>
+      </div>
+      <div class="sub-bar" style="margin-top:0;margin-bottom:10px;">
+        <button class="btn-sm btn-primary" type="button" onclick="downloadStorageBackup()">\u{1F4E5} \u5BFC\u51FA JSON \u5907\u4EFD</button>
+        <label class="btn-sm" style="cursor:pointer;">
+          \u{1F4E4} \u5BFC\u5165 JSON \u6062\u590D
+          <input type="file" id="importBackupFile" accept=".json,application/json" style="display:none;" onchange="importStorageBackup(this)">
+        </label>
+        <button class="btn-sm" type="button" onclick="saveBackupToR2Click()">\u2601\uFE0F \u5907\u4EFD\u5FEB\u7167\u5230 R2/\u5B58\u50A8\u6876</button>
+        <button class="btn-sm" type="button" onclick="loadR2BackupList()">\u{1F4C2} \u5237\u65B0 R2 \u5FEB\u7167\u5217\u8868</button>
+      </div>
+      <div id="storageBackupMsg" class="help-note" style="margin-top:0;">\u8BF4\u660E\uFF1A\u5BFC\u51FA\u4E0E\u4E91\u7AEF\u5FEB\u7167\u5747<strong>\u4E0D\u5305\u542B</strong> <code>PASSWORD</code>\u3001<code>UUID</code> \u6216\u5916\u90E8\u5B58\u50A8 Token \u7B49\u654F\u611F\u5BC6\u94A5\uFF0C\u53EF\u5B89\u5168\u4FDD\u5B58\u3002</div>
+      <div id="r2BackupList" style="margin-top:10px;display:flex;flex-direction:column;gap:8px;"></div>
     </div>
   </div>
 
@@ -8660,6 +9268,51 @@ function applyStorageHealth(health){
   };
   setIndicator('kvStatusDot', 'kvStatusText', health.kv);
   setIndicator('dbStatusDot', 'dbStatusText', health.db);
+  setIndicator('r2StatusDot', 'r2StatusText', health.r2);
+  setIndicator('upstashStatusDot', 'upstashStatusText', health.upstash);
+  setIndicator('extKvStatusDot', 'extKvStatusText', health.externalKv);
+}
+
+function applyCdnContext(cdnContext, cdnSummary){
+  const statusEl = document.getElementById('cdnContextStatus');
+  if(statusEl && cdnContext && typeof cdnContext === 'object'){
+    const label = cdnContext.label || '\u76F4\u8FDE\u6E90\u7AD9\uFF08\u672A\u68C0\u6D4B\u5230 CDN \u56DE\u6E90\u5934\uFF09';
+    const parts = [cdnContext.viaCdn ? ('\u{1F7E2} \u5F53\u524D\u8BF7\u6C42\u5DF2\u547D\u4E2D CDN\uFF1A' + label) : ('\u26AA \u5F53\u524D\u8BF7\u6C42\uFF1A' + label)];
+    if(cdnContext.pop) parts.push('POP: ' + cdnContext.pop);
+    if(cdnContext.clientIpHeader) parts.push('\u771F\u5B9EIP\u5934: ' + cdnContext.clientIpHeader);
+    if(cdnContext.traceHeader) parts.push('\u94FE\u8DEF\u8FFD\u8E2A: ' + cdnContext.traceHeader);
+    statusEl.style.color = cdnContext.viaCdn ? 'var(--green)' : 'var(--muted)';
+    statusEl.textContent = parts.join(' \xB7 ');
+  }
+  const summaryEl = document.getElementById('cdnSummaryStatus');
+  const warnEl = document.getElementById('cdnConfigWarning');
+  if(Array.isArray(cdnSummary)){
+    if(summaryEl){
+      if(cdnSummary.length === 0){
+        summaryEl.textContent = '\u5F53\u524D\u672A\u751F\u6210 CDN \u8282\u70B9\u6458\u8981\u3002';
+      }else{
+        summaryEl.textContent = cdnSummary.map((item) => {
+          const modeText = item.isDirect
+            ? '\u6E90\u7AD9\u76F4\u8FDE'
+            : (item.separatedEdgeCount > 0 ? ('\u4F18\u9009\u5206\u79BB ' + item.separatedEdgeCount + '/' + item.endpointCount) : '\u57DF\u540D\u76F4\u8FDE');
+          const edText = item.omitEarlyData ? '\u5DF2\u53BB?ed=2560' : '\u4FDD\u7559?ed';
+          const statusIcon = item.configured === false ? '\u26A0\uFE0F\u672A\u586B\u4E13\u5C5E\u57DF\u540D(\u56DE\u843D\u5F53\u524D\u57DF)' : '\u2705\u5DF2\u751F\u6548';
+          return item.label + ' [' + statusIcon + ' \xB7 ' + modeText + ' \xB7 ' + edText + ' \xB7 Host:' + (item.host || '-') + ']';
+        }).join(' \uFF5C ');
+      }
+    }
+    if(warnEl){
+      const unconfigured = cdnSummary.filter((item) => item && item.configured === false);
+      if(unconfigured.length > 0){
+        warnEl.style.display = 'block';
+        warnEl.textContent = '\u26A0\uFE0F \u63D0\u793A\uFF1A' + unconfigured.map((item) => item.label).join('\u3001') +
+          ' \u5C1A\u672A\u914D\u7F6E\u4E13\u5C5E\u52A0\u901F\u57DF\u540D\uFF0C\u5F53\u524D\u4EC5\u56DE\u843D\u5230\u9ED8\u8BA4\u57DF\u540D\uFF08\u5E76\u672A\u771F\u6B63\u7ECF\u8FC7\u5BF9\u5E94 CDN \u8282\u70B9\uFF09\u3002\u8BF7\u5148\u5728\u5BF9\u5E94\u4E91\u63A7\u5236\u53F0\u521B\u5EFA\u7AD9\u70B9\u56DE\u6E90\u5230\u672C\u670D\u52A1\u5E76\u5F00\u542F WebSocket\uFF0C\u518D\u5C06\u52A0\u901F\u57DF\u540D\u586B\u5165\u4E0B\u65B9\u5E76\u4FDD\u5B58\u3002';
+      }else{
+        warnEl.style.display = 'none';
+        warnEl.textContent = '';
+      }
+    }
+  }
 }
 
 async function refreshStorageHealth(){
@@ -8668,10 +9321,143 @@ async function refreshStorageHealth(){
     const data = await res.json();
     if(data && data.ok){
       applyStorageHealth(data);
-      showToast('KV / \u6570\u636E\u5E93\u72B6\u6001\u5DF2\u5237\u65B0');
+      showToast('KV / \u6570\u636E\u5E93 / \u5B58\u50A8\u6876\u72B6\u6001\u5DF2\u5237\u65B0');
     }
   }catch(e){
     showToast('\u5B58\u50A8\u72B6\u6001\u63A2\u6D4B\u5931\u8D25: ' + e.message);
+  }
+}
+
+function setBackupMsg(msg, isError){
+  const el = document.getElementById('storageBackupMsg');
+  if(!el) return;
+  el.textContent = msg;
+  el.style.color = isError ? 'var(--red)' : 'var(--green)';
+}
+
+function downloadStorageBackup(){
+  window.location.href = '${base}/api/storage-backup';
+  setBackupMsg('\u5DF2\u5F00\u59CB\u5BFC\u51FA JSON \u914D\u7F6E\u5907\u4EFD\uFF08\u4E0D\u542B\u654F\u611F\u5BC6\u94A5\uFF09\u3002', false);
+}
+
+async function importStorageBackup(input){
+  const file = input && input.files && input.files[0];
+  if(!file) return;
+  try{
+    const text = await file.text();
+    const snapshot = JSON.parse(text);
+    const res = await fetch('${base}/api/storage-backup', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'import', snapshot })
+    });
+    const data = await res.json();
+    if(data && data.ok){
+      setBackupMsg('\u5DF2\u6062\u590D\uFF1A' + (data.restored || []).join('\u3001') + '\uFF08\u5F53\u524D\u5B58\u50A8\uFF1A' + (data.backend || '\u5185\u5B58') + '\uFF09', false);
+      showToast('\u5907\u4EFD\u5DF2\u6062\u590D');
+      if(typeof loadNodes === 'function') loadNodes();
+    } else {
+      setBackupMsg('\u6062\u590D\u5931\u8D25\uFF1A' + (data.error || '\u672A\u77E5\u9519\u8BEF'), true);
+    }
+  }catch(e){
+    setBackupMsg('\u5907\u4EFD\u6587\u4EF6\u89E3\u6790\u6216\u5BFC\u5165\u5931\u8D25\uFF1A' + e.message, true);
+  } finally {
+    input.value = '';
+  }
+}
+
+function renderR2Backups(backups){
+  const box = document.getElementById('r2BackupList');
+  if(!box) return;
+  box.textContent = '';
+  if(!Array.isArray(backups) || !backups.length){
+    const empty = document.createElement('div');
+    empty.className = 'help-note';
+    empty.style.marginTop = '0';
+    empty.textContent = '\u6682\u65E0 R2/\u5B58\u50A8\u6876\u4E91\u7AEF\u5FEB\u7167\uFF08\u7ED1\u5B9A BUCKET/R2 \u540E\u70B9\u51FB\u300C\u5907\u4EFD\u5FEB\u7167\u5230 R2/\u5B58\u50A8\u6876\u300D\u521B\u5EFA\uFF09\u3002';
+    box.appendChild(empty);
+    return;
+  }
+  backups.forEach(item => {
+    const row = document.createElement('div');
+    row.className = 'node-card';
+    row.style.padding = '10px 12px';
+    const info = document.createElement('div');
+    info.style.fontSize = '12px';
+    const title = document.createElement('div');
+    title.style.fontWeight = '600';
+    title.textContent = item.name || item.key || 'backup.json';
+    const sub = document.createElement('div');
+    sub.style.color = 'var(--muted)';
+    sub.textContent = (item.uploaded ? item.uploaded.slice(0, 19).replace('T', ' ') + ' \xB7 ' : '') + (item.size || 0) + ' B';
+    info.appendChild(title);
+    info.appendChild(sub);
+    const btn = document.createElement('button');
+    btn.className = 'btn-sm';
+    btn.type = 'button';
+    btn.textContent = '\u6062\u590D\u6B64\u5FEB\u7167';
+    btn.onclick = () => restoreR2BackupClick(item.key);
+    row.appendChild(info);
+    row.appendChild(btn);
+    box.appendChild(row);
+  });
+}
+
+async function saveBackupToR2Click(){
+  setBackupMsg('\u6B63\u5728\u5199\u5165 R2 / \u5BF9\u8C61\u5B58\u50A8\u6876\u5FEB\u7167\u2026', false);
+  try{
+    const res = await fetch('${base}/api/storage-backup', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'save-r2' })
+    });
+    const data = await res.json();
+    if(data && data.ok){
+      setBackupMsg('\u4E91\u7AEF\u5FEB\u7167\u5DF2\u4FDD\u5B58\uFF1A' + (data.saved?.key || '') + '\uFF08' + (data.saved?.size || 0) + ' B\uFF09', false);
+      renderR2Backups(data.backups || []);
+      showToast('\u5DF2\u5907\u4EFD\u5230 R2 / \u5B58\u50A8\u6876');
+    } else {
+      setBackupMsg(data.error || '\u5907\u4EFD\u5931\u8D25', true);
+    }
+  }catch(e){
+    setBackupMsg('\u5907\u4EFD\u8BF7\u6C42\u5931\u8D25\uFF1A' + e.message, true);
+  }
+}
+
+async function loadR2BackupList(){
+  try{
+    const res = await fetch('${base}/api/storage-backup?mode=r2');
+    const data = await res.json();
+    if(data && data.ok){
+      renderR2Backups(data.backups || []);
+      setBackupMsg('\u5DF2\u8BFB\u53D6 R2 / \u5BF9\u8C61\u5B58\u50A8\u6876\u5FEB\u7167\u5217\u8868\uFF08\u5171 ' + (data.backups || []).length + ' \u4EFD\uFF09\u3002', false);
+    } else {
+      setBackupMsg(data.error || '\u8BFB\u53D6\u5FEB\u7167\u5931\u8D25', true);
+    }
+  }catch(e){
+    setBackupMsg('\u8BFB\u53D6\u5FEB\u7167\u5217\u8868\u5931\u8D25\uFF1A' + e.message, true);
+  }
+}
+
+async function restoreR2BackupClick(key){
+  if(!key) return;
+  setBackupMsg('\u6B63\u5728\u4ECE R2 \u6062\u590D\u5FEB\u7167\uFF1A' + key + '\u2026', false);
+  try{
+    const res = await fetch('${base}/api/storage-backup', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'restore-r2', key })
+    });
+    const data = await res.json();
+    if(data && data.ok){
+      setBackupMsg('\u5DF2\u4ECE\u5FEB\u7167\u6062\u590D\uFF1A' + (data.restored || []).join('\u3001'), false);
+      showToast('R2 \u5FEB\u7167\u5DF2\u6062\u590D');
+      if(typeof loadNodes === 'function') loadNodes();
+    } else {
+      setBackupMsg(data.error || '\u6062\u590D\u5931\u8D25', true);
+    }
+  }catch(e){
+    setBackupMsg('\u6062\u590D\u8BF7\u6C42\u5931\u8D25\uFF1A' + e.message, true);
   }
 }
 
@@ -8761,6 +9547,7 @@ async function loadNodes(){
     allSsNodes = data.shadowsocks || [];
     allRegions = data.regions || [];
     if(data.storageHealth) applyStorageHealth(data.storageHealth);
+    if(data.cdnContext || data.cdnSummary) applyCdnContext(data.cdnContext, data.cdnSummary);
     const netBadge = document.getElementById('detectedNetBadge');
     if(netBadge && data.detectedNetwork){
       netBadge.textContent = '\u5F53\u524D\u63A2\u6D4B\u7F51\u7EDC: ' + (data.detectedNetwork.label || '\u5168\u7403\u968F\u673A\u4F18\u9009');
@@ -9181,6 +9968,7 @@ async function runTrueConnDiag(){
         ? ('\u2705 \u8DEF\u7531\u7CBE\u51C6\u5339\u914D\u65E0\u51B2\u7A81 (\u7BA1\u7406: ' + rd.adminBase + ' \xB7 WS: ' + rd.wsPrefix + ')')
         : ('\u26A0\uFE0F ' + (rd.warnings || []).join('\uFF1B'));
     }
+    if(d.cdnContext) applyCdnContext(d.cdnContext);
   }catch(e){
     if(gEl){ gEl.style.color='var(--red)'; gEl.textContent='\u8BCA\u65AD\u5F02\u5E38: ' + e.message; }
   }
@@ -10636,7 +11424,7 @@ function sanitizeIface(raw) {
   const s = String(raw || "wg0").trim();
   return /^wg[0-9a-z_-]{0,12}$/i.test(s) ? s : "wg0";
 }
-var memoryVpsWgState = null;
+var memoryVpsWgState2 = null;
 function defaultStateFromEnv(env = {}) {
   const port = Math.max(1, Math.min(Number(env.WG_VPS_PORT) || DEFAULT_PORT, 65535));
   return {
@@ -10670,8 +11458,8 @@ async function loadVpsWgConfig(env = {}) {
     } catch {
     }
   }
-  if (!persisted && memoryVpsWgState) {
-    persisted = memoryVpsWgState;
+  if (!persisted && memoryVpsWgState2) {
+    persisted = memoryVpsWgState2;
   }
   if (persisted && typeof persisted === "object") {
     if (persisted.iface) state.iface = sanitizeIface(persisted.iface);
@@ -10751,7 +11539,7 @@ async function saveVpsWgConfig(env = {}, updates = {}) {
   if (Array.isArray(updates.peers)) {
     next.peers = updates.peers.slice(0, 50);
   }
-  memoryVpsWgState = next;
+  memoryVpsWgState2 = next;
   const serialized = JSON.stringify(next);
   if (env.DB && typeof env.DB.prepare === "function") {
     try {
@@ -10847,7 +11635,7 @@ async function deleteVpsWgPeer(env = {}, targetId = "") {
   };
 }
 async function resetVpsWgConfig(env = {}) {
-  memoryVpsWgState = null;
+  memoryVpsWgState2 = null;
   const saved = await saveVpsWgConfig(env, {
     endpoint: "",
     publicKey: "",
@@ -10874,7 +11662,7 @@ async function detectVpsWgCapabilities({
 } = {}) {
   const activePlatform = String(env.DEPLOY_PLATFORM || platform || "cloudflare").toLowerCase();
   const saved = await loadVpsWgConfig(env);
-  const canHostNode = Boolean(udpRelaySupported) && activePlatform !== "cloudflare" && activePlatform !== "vercel";
+  const canHostNode = Boolean(udpRelaySupported) && activePlatform !== "cloudflare" && activePlatform !== "vercel" && activePlatform !== "esa";
   let kernel = {
     runtime: canHostNode ? "node" : activePlatform,
     wgCliAvailable: false,
@@ -10900,7 +11688,7 @@ async function detectVpsWgCapabilities({
   let statusText = "";
   if (!canHostNode) {
     mode = "unsupported";
-    statusText = activePlatform === "vercel" ? "\u5F53\u524D\u4E3A Vercel Serverless \u73AF\u5883\uFF0C\u4E0D\u652F\u6301\u672C\u673A UDP/WireGuard \u670D\u52A1\u7AEF\uFF0C\u8BF7\u6539\u7528 Docker / cloady.io / VPS \u90E8\u7F72\uFF0C\u6216\u624B\u52A8\u586B\u5165\u5916\u90E8 VPS \u516C\u94A5/Endpoint \u751F\u6210\u5BA2\u6237\u7AEF\u914D\u7F6E\u3002" : "\u5F53\u524D\u4E3A Cloudflare Workers / Pages \u8FB9\u7F18\u65E0\u670D\u52A1\u5668\u73AF\u5883\uFF0C\u4E0D\u5141\u8BB8\u76F4\u63A5\u8FD0\u884C\u672C\u673A WireGuard \u670D\u52A1\u7AEF\u6216\u975E 53 UDP \u4E2D\u7EE7\u3002\u8BF7\u4F7F\u7528 Docker / cloady.io / VPS \u90E8\u7F72\u542F\u7528\u4E00\u952E\u6CE8\u518C\uFF0C\u6216\u4F7F\u7528\u4E0A\u65B9 WARP \u6CE8\u518C\u3002";
+    statusText = activePlatform === "vercel" ? "\u5F53\u524D\u4E3A Vercel Serverless \u73AF\u5883\uFF0C\u4E0D\u652F\u6301\u672C\u673A UDP/WireGuard \u670D\u52A1\u7AEF\uFF0C\u8BF7\u6539\u7528 Docker / cloady.io / VPS \u90E8\u7F72\uFF0C\u6216\u624B\u52A8\u586B\u5165\u5916\u90E8 VPS \u516C\u94A5/Endpoint \u751F\u6210\u5BA2\u6237\u7AEF\u914D\u7F6E\u3002" : activePlatform === "esa" ? "\u5F53\u524D\u4E3A\u963F\u91CC\u4E91 ESA \u8FB9\u7F18\u51FD\u6570\u73AF\u5883\uFF0C\u4E0D\u652F\u6301\u672C\u673A UDP/WireGuard \u670D\u52A1\u7AEF\u6216\u539F\u59CB TCP \u4EE3\u7406\u51FA\u7AD9\uFF1B\u53EF\u7528\u4E8E\u9762\u677F\u3001\u8BA2\u9605\u3001\u8BCA\u65AD\u4E0E\u591A\u4E91\u5B58\u50A8\u7BA1\u7406\uFF0C\u5B9E\u9645\u4EE3\u7406\u8BF7\u4F7F\u7528 Cloudflare Workers/Pages \u6216 Docker/VPS\u3002" : "\u5F53\u524D\u4E3A Cloudflare Workers / Pages \u8FB9\u7F18\u65E0\u670D\u52A1\u5668\u73AF\u5883\uFF0C\u4E0D\u5141\u8BB8\u76F4\u63A5\u8FD0\u884C\u672C\u673A WireGuard \u670D\u52A1\u7AEF\u6216\u975E 53 UDP \u4E2D\u7EE7\u3002\u8BF7\u4F7F\u7528 Docker / cloady.io / VPS \u90E8\u7F72\u542F\u7528\u4E00\u952E\u6CE8\u518C\uFF0C\u6216\u4F7F\u7528\u4E0A\u65B9 WARP \u6CE8\u518C\u3002";
   } else if (kernel.wgInterfaceUp) {
     mode = "kernel";
     statusText = `\u2705 \u5BBF\u4E3B\u673A\u5185\u6838\u63A5\u53E3 ${kernel.iface} \u5DF2\u8FD0\u884C\uFF08\u7AEF\u53E3 ${effectivePort}\uFF09\uFF0C\u70B9\u51FB\u4E00\u952E\u6CE8\u518C\u5C06\u5B9E\u65F6\u4E0B\u53D1\u5BA2\u6237\u7AEF\u5BC6\u94A5\u5E76\u5199\u5165\u5185\u6838 Peer \u767D\u540D\u5355\u3002`;
@@ -11636,6 +12424,9 @@ async function camouflage(request, env, url) {
     try {
       const base = target.startsWith("http") ? target : `https://${target}`;
       const upstream = new URL(base);
+      if (!isSafeExternalHttpUrl(upstream.origin)) {
+        throw new Error("Unsafe FAKE_WEBSITE target");
+      }
       const proxied = new URL(url.pathname + url.search, upstream.origin);
       const res = await fetch(proxied.toString(), {
         method: request.method,
@@ -11815,19 +12606,109 @@ function resolveEffectiveTlsContext({ request, url, runtimeSettings = {}, active
     mismatchWarning
   };
 }
+function detectCdnRequestContext(request) {
+  const headers = request?.headers;
+  if (!headers || typeof headers.get !== "function") {
+    return {
+      viaCdn: false,
+      viaCloudflare: false,
+      provider: "direct",
+      label: "\u76F4\u8FDE\u6E90\u7AD9\uFF08\u672A\u68C0\u6D4B\u5230 CDN \u56DE\u6E90\u5934\uFF09",
+      pop: "",
+      clientIpHeader: "",
+      traceHeader: ""
+    };
+  }
+  const cfRay = headers.get("cf-ray") || "";
+  const cfVisitor = headers.get("cf-visitor") || "";
+  const cfIp = headers.get("cf-connecting-ip") || "";
+  if (cfRay || cfVisitor || cfIp) {
+    const pop = cfRay.includes("-") ? cfRay.split("-").pop().trim() : "";
+    return {
+      viaCdn: true,
+      viaCloudflare: true,
+      provider: "cloudflare",
+      label: pop ? `Cloudflare CDN\uFF08\u8FB9\u7F18 POP: ${pop}\uFF09` : "Cloudflare CDN",
+      pop,
+      clientIpHeader: cfIp ? "cf-connecting-ip" : "",
+      traceHeader: cfRay ? `cf-ray: ${cfRay}` : "cf-visitor"
+    };
+  }
+  const eoIp = headers.get("eo-connecting-ip") || "";
+  const eoHost = headers.get("eo-pages-host") || "";
+  const txLog = headers.get("x-nws-log-uuid") || headers.get("eo-log-uuid") || "";
+  if (eoIp || eoHost || txLog) {
+    return {
+      viaCdn: true,
+      viaCloudflare: false,
+      provider: "tencent",
+      label: "\u817E\u8BAF\u4E91 CDN / EdgeOne",
+      pop: "",
+      clientIpHeader: eoIp ? "eo-connecting-ip" : "",
+      traceHeader: txLog ? `log-uuid: ${txLog.slice(0, 24)}` : "eo-pages-host"
+    };
+  }
+  const aliIp = headers.get("ali-cdn-real-ip") || "";
+  const eagleId = headers.get("eagleid") || "";
+  const aliSave = headers.get("ali-swift-global-savetime") || "";
+  if (aliIp || eagleId || aliSave) {
+    return {
+      viaCdn: true,
+      viaCloudflare: false,
+      provider: "aliyun",
+      label: "\u963F\u91CC\u4E91 CDN / DCDN / ESA",
+      pop: "",
+      clientIpHeader: aliIp ? "ali-cdn-real-ip" : "",
+      traceHeader: eagleId ? `eagleid: ${eagleId.slice(0, 24)}` : "ali-swift"
+    };
+  }
+  const cdnLoop = headers.get("cdn-loop") || "";
+  const xRealIp = headers.get("x-real-ip") || "";
+  const xForwardedFor = headers.get("x-forwarded-for") || "";
+  if (cdnLoop || xRealIp || xForwardedFor) {
+    return {
+      viaCdn: Boolean(cdnLoop),
+      viaCloudflare: false,
+      provider: cdnLoop ? "generic-cdn" : "reverse-proxy",
+      label: cdnLoop ? `CDN / \u53CD\u4EE3\u94FE\u8DEF (${cdnLoop.slice(0, 32)})` : "\u524D\u7F6E\u53CD\u5411\u4EE3\u7406\uFF08Nginx / Caddy / PaaS\uFF09",
+      pop: "",
+      clientIpHeader: xRealIp ? "x-real-ip" : xForwardedFor ? "x-forwarded-for" : "",
+      traceHeader: cdnLoop ? `cdn-loop: ${cdnLoop.slice(0, 32)}` : "x-forwarded-for"
+    };
+  }
+  return {
+    viaCdn: false,
+    viaCloudflare: false,
+    provider: "direct",
+    label: "\u76F4\u8FDE\u6E90\u7AD9\uFF08\u672A\u68C0\u6D4B\u5230 CDN \u56DE\u6E90\u5934\uFF09",
+    pop: "",
+    clientIpHeader: "",
+    traceHeader: ""
+  };
+}
 function json(data, init = {}) {
-  return new Response(JSON.stringify(data), {
-    headers: {
-      "content-type": "application/json;charset=utf-8",
-      "x-robots-tag": "noindex, nofollow"
-    },
-    ...init
+  const { headers: extraHeaders, ...rest } = init;
+  const headers = new Headers({
+    "content-type": "application/json;charset=utf-8",
+    "cache-control": "no-store, no-cache, must-revalidate",
+    "cdn-cache-control": "no-store",
+    pragma: "no-cache",
+    "x-accel-buffering": "no",
+    "x-robots-tag": "noindex, nofollow"
   });
+  if (extraHeaders) {
+    for (const [k, v] of new Headers(extraHeaders)) headers.set(k, v);
+  }
+  return new Response(JSON.stringify(data), { headers, ...rest });
 }
 function html(body, init = {}) {
   const { headers: extraHeaders, ...rest } = init;
   const headers = new Headers({
     "content-type": "text/html;charset=utf-8",
+    "cache-control": "no-store, no-cache, must-revalidate",
+    "cdn-cache-control": "no-store",
+    pragma: "no-cache",
+    "x-accel-buffering": "no",
     "x-robots-tag": "noindex, nofollow"
   });
   if (extraHeaders) {
@@ -11836,9 +12717,7 @@ function html(body, init = {}) {
   return new Response(body, { headers, ...rest });
 }
 function passwordBackendLabel(env) {
-  if (env.DB) return "D1 \u6570\u636E\u5E93";
-  if (env.KV) return "KV \u5B58\u50A8";
-  return "\u73AF\u5883\u53D8\u91CF (PASSWORD)";
+  return getStorageBackendLabel(env);
 }
 function hasValidOrigin(request) {
   const origin = request.headers.get("origin");
@@ -11857,12 +12736,12 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
     const activePlatform = env.DEPLOY_PLATFORM || platform;
     if (url.pathname === "/healthz" && (request.method === "GET" || request.method === "HEAD")) {
       const configuredUuid = Boolean(env.UUID && isValidUUID(env.UUID));
-      const configuredPass = Boolean(env.PASSWORD || env.DB || env.KV);
+      const configuredPass = Boolean(env.PASSWORD || hasPersistentStorage(env));
       return json({
         ok: true,
         platform: activePlatform,
         configured: configuredUuid && configuredPass,
-        tcpSupported: activePlatform !== "vercel",
+        tcpSupported: activePlatform !== "vercel" && activePlatform !== "esa",
         udpRelaySupported: Boolean(udpConnect),
         timestamp: (/* @__PURE__ */ new Date()).toISOString()
       });
@@ -11871,7 +12750,7 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
     if (!userID) {
       return new Response("\u914D\u7F6E\u9519\u8BEF\uFF1A\u8BF7\u5728\u90E8\u7F72\u5E73\u53F0\u8BBE\u7F6E UUID\uFF08\u6807\u51C6 UUIDv4\uFF09\u548C PASSWORD\u3002", { status: 503 });
     }
-    if (!env.PASSWORD && !env.DB && !env.KV) {
+    if (!env.PASSWORD && !hasPersistentStorage(env)) {
       return new Response("\u914D\u7F6E\u9519\u8BEF\uFF1A\u8BF7\u5728\u90E8\u7F72\u5E73\u53F0\u8BBE\u7F6E PASSWORD\u3002", { status: 503 });
     }
     const runtimeSettings = await loadRuntimeSettings(env);
@@ -11943,7 +12822,8 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
       const randomPreferred = randParam === null ? Boolean(runtimeSettings.randomPreferred) : randParam === "1" || randParam === "true";
       const networkInfo = detectClientNetwork(request);
       const resolvedWsPath = wsPath ? runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath) : "";
-      const viaCloudflare = Boolean(request.headers.get("cf-ray") || request.headers.get("cf-visitor"));
+      const cdnContext = detectCdnRequestContext(request);
+      const viaCloudflare = cdnContext.viaCloudflare;
       const effectivePreferred = !runtimeSettings.preferredIPs && !randomPreferred && activePlatform !== "cloudflare" && !viaCloudflare && cdn === "cloudflare" ? "direct" : runtimeSettings.preferredIPs;
       const body = buildSubscription(
         {
@@ -11978,6 +12858,9 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
         headers: {
           "content-type": "text/plain;charset=utf-8",
           "cache-control": "no-store",
+          "cdn-cache-control": "no-store",
+          pragma: "no-cache",
+          "x-accel-buffering": "no",
           "profile-update-interval": "6",
           "subscription-userinfo": "upload=0; download=0; total=0",
           "x-robots-tag": "noindex, nofollow"
@@ -12078,7 +12961,8 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
         const cdn = cdnParam ? normalizeCdnMode(cdnParam) : runtimeSettings.cdnMode || "cloudflare";
         const networkInfo = detectClientNetwork(request);
         const resolvedWsPath = wsPath ? runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath) : "";
-        const viaCloudflare = Boolean(request.headers.get("cf-ray") || request.headers.get("cf-visitor"));
+        const cdnContext = detectCdnRequestContext(request);
+        const viaCloudflare = cdnContext.viaCloudflare;
         const autoDirectApplied = Boolean(
           !runtimeSettings.preferredIPs && !runtimeSettings.randomPreferred && activePlatform !== "cloudflare" && !viaCloudflare && cdn === "cloudflare"
         );
@@ -12112,9 +12996,10 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
         return json({
           ...nodesData,
           platform: activePlatform,
-          tcpSupported: activePlatform !== "vercel",
+          tcpSupported: activePlatform !== "vercel" && activePlatform !== "esa",
           udpRelaySupported: Boolean(udpConnect),
           viaCloudflare,
+          cdnContext,
           autoDirectApplied,
           host,
           cdn,
@@ -12142,6 +13027,105 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
       if (route === "/api/storage-health") {
         const storageHealth = await checkStorageHealth(env, activePlatform);
         return json({ ok: true, ...storageHealth });
+      }
+      if (route === "/api/storage-backup") {
+        const buildCurrentSnapshot = async () => {
+          const [curSettings, curExits, curWarp, curWg] = await Promise.all([
+            loadRuntimeSettings(env),
+            loadRegionExits(env),
+            loadWarpHistory(env),
+            loadVpsWgState(env)
+          ]);
+          return buildStorageSnapshot({
+            runtimeSettings: curSettings,
+            regionExits: curExits,
+            warpHistory: curWarp.items,
+            vpsWgState: curWg.state
+          });
+        };
+        const applySnapshot = async (snapshot) => {
+          if (!snapshot || typeof snapshot !== "object") {
+            return json({ ok: false, error: "\u5907\u4EFD\u5185\u5BB9\u683C\u5F0F\u65E0\u6548" }, { status: 400 });
+          }
+          const restored = [];
+          if (snapshot.runtimeSettings && typeof snapshot.runtimeSettings === "object") {
+            await saveRuntimeSettings(env, snapshot.runtimeSettings);
+            restored.push("\u8FD0\u884C\u914D\u7F6E");
+          }
+          if (snapshot.regionExits && typeof snapshot.regionExits === "object") {
+            await saveRegionExits(env, snapshot.regionExits);
+            restored.push("\u5730\u533A\u843D\u5730 IP");
+          }
+          if (Array.isArray(snapshot.warpHistory) && snapshot.warpHistory.length) {
+            await syncWarpHistory(env, snapshot.warpHistory);
+            restored.push("WARP \u5386\u53F2");
+          }
+          if (snapshot.vpsWgState && typeof snapshot.vpsWgState === "object") {
+            await saveVpsWgState(env, snapshot.vpsWgState);
+            restored.push("VPS WG \u72B6\u6001");
+          }
+          return json({
+            ok: true,
+            restored,
+            backend: getStorageBackendLabel(env)
+          });
+        };
+        if (request.method === "GET") {
+          if (url.searchParams.get("mode") === "r2") {
+            try {
+              const backups = await listR2Backups(env);
+              return json({ ok: true, backups });
+            } catch (err) {
+              return json({ ok: false, error: String(err?.message || err) }, { status: 400 });
+            }
+          }
+          const snapshot = await buildCurrentSnapshot();
+          return new Response(JSON.stringify(snapshot, null, 2), {
+            headers: {
+              "content-type": "application/json;charset=utf-8",
+              "content-disposition": `attachment; filename="beijihu-backup-${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}.json"`,
+              "cache-control": "no-store",
+              "x-robots-tag": "noindex, nofollow"
+            }
+          });
+        }
+        if (request.method === "POST") {
+          const body = await request.json().catch(() => ({}));
+          const action = String(body?.action || "").trim().toLowerCase();
+          if (action === "save-r2") {
+            try {
+              const snapshot = await buildCurrentSnapshot();
+              const saved = await saveBackupToR2(env, snapshot);
+              const backups = await listR2Backups(env);
+              return json({ ok: true, saved, backups });
+            } catch (err) {
+              return json({ ok: false, error: String(err?.message || err) }, { status: 400 });
+            }
+          }
+          if (action === "list-r2") {
+            try {
+              const backups = await listR2Backups(env);
+              return json({ ok: true, backups });
+            } catch (err) {
+              return json({ ok: false, error: String(err?.message || err) }, { status: 400 });
+            }
+          }
+          if (action === "restore-r2") {
+            try {
+              const { key, snapshot } = await restoreBackupFromR2(env, body?.key || "");
+              const res = await applySnapshot(snapshot);
+              const payload = await res.json();
+              return json({ ...payload, key }, { status: res.status });
+            } catch (err) {
+              return json({ ok: false, error: String(err?.message || err) }, { status: 400 });
+            }
+          }
+          if (action === "import") {
+            return applySnapshot(body?.snapshot);
+          }
+          return json({ ok: false, error: "\u672A\u77E5\u5907\u4EFD\u64CD\u4F5C" }, { status: 400 });
+        }
+        return json({ ok: false, error: "Method not allowed" }, { status: 405 });
       }
       if (route === "/api/settings") {
         if (request.method === "POST") {
@@ -12180,7 +13164,8 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
             wireguardWss: "\u53D7\u63A7\u4E8E\u7CFB\u7EDF\u65F6\u949F\u7528\u4E8E TLS 1.3 \u8BC1\u4E66\u4E0E WARP API \u6CE8\u518C\uFF08\u5EFA\u8BAE\u504F\u5DEE < 60s\uFF09"
           },
           tlsDiagnostics: tlsCtx,
-          routeDiagnostics
+          routeDiagnostics,
+          cdnContext: detectCdnRequestContext(request)
         });
       }
       if (route === "/api/regions") {
@@ -12421,14 +13406,14 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
           const cleanEndpointHost = body?.endpointHost !== void 0 ? sanitizeDomainInput(body.endpointHost) : "";
           const explicitEndpoint = body?.endpoint ? String(body.endpoint).trim() : "";
           const resolvedEndpoint = explicitEndpoint || (cleanEndpointHost ? `${cleanEndpointHost}:${parsedPort || 51820}` : void 0);
-          if (!udpRelaySupported || activePlatform === "cloudflare" || activePlatform === "vercel") {
+          if (!udpRelaySupported || activePlatform === "cloudflare" || activePlatform === "vercel" || activePlatform === "esa") {
             return json(
               {
                 ok: false,
                 platform: activePlatform,
                 supported: false,
                 udpRelaySupported: false,
-                error: "\u5F53\u524D\u8FD0\u884C\u5E73\u53F0\u4E0D\u652F\u6301\u51FA\u7AD9 UDP\uFF08\u5982 Cloudflare Workers/Pages \u6216 Vercel Serverless\uFF09\uFF0C\u65E0\u6CD5\u5728\u6B64\u4E00\u952E\u6CE8\u518C VPS WireGuard \u8282\u70B9\uFF1B\u8BF7\u90E8\u7F72\u5728\u72EC\u7ACB VPS\u3001Docker \u6216\u652F\u6301\u539F\u751F UDP \u7684\u5BB9\u5668\u5E73\u53F0\u3002"
+                error: "\u5F53\u524D\u8FD0\u884C\u5E73\u53F0\u4E0D\u652F\u6301\u51FA\u7AD9 UDP\uFF08\u5982 Cloudflare Workers/Pages\u3001Vercel Serverless \u6216\u963F\u91CC\u4E91 ESA \u8FB9\u7F18\u51FD\u6570\uFF09\uFF0C\u65E0\u6CD5\u5728\u6B64\u4E00\u952E\u6CE8\u518C VPS WireGuard \u8282\u70B9\uFF1B\u8BF7\u90E8\u7F72\u5728\u72EC\u7ACB VPS\u3001Docker \u6216\u652F\u6301\u539F\u751F UDP \u7684\u5BB9\u5668\u5E73\u53F0\u3002"
               },
               { status: 400 }
             );
@@ -12541,7 +13526,7 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
         if (!password) return json({ error: "\u5BC6\u7801\u4E0D\u80FD\u4E3A\u7A7A" }, { status: 400 });
         const backend = await savePassword(env, password);
         if (!backend) {
-          return json({ error: "\u5F53\u524D\u672A\u7ED1\u5B9A D1/KV\uFF0C\u65E0\u6CD5\u5728\u7EBF\u4FEE\u6539\uFF1B\u8BF7\u6539\u7528 PASSWORD \u73AF\u5883\u53D8\u91CF" }, { status: 400 });
+          return json({ error: "\u5F53\u524D\u672A\u7ED1\u5B9A D1/KV/R2 \u6216\u5916\u90E8 REST KV\uFF0C\u65E0\u6CD5\u5728\u7EBF\u4FEE\u6539\uFF1B\u8BF7\u6539\u7528 PASSWORD \u73AF\u5883\u53D8\u91CF" }, { status: 400 });
         }
         return json({ ok: true, backend });
       }
@@ -12567,9 +13552,10 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
             storageHealth,
             tlsDiagnostics: tlsCtx,
             routeDiagnostics,
+            cdnContext: detectCdnRequestContext(request),
             serverEpochMs: Date.now(),
             platform: activePlatform,
-            tcpSupported: activePlatform !== "vercel",
+            tcpSupported: activePlatform !== "vercel" && activePlatform !== "esa",
             udpRelaySupported: Boolean(udpConnect),
             antiDetection: {
               adminPathSet: Boolean(base),

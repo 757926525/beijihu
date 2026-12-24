@@ -63,11 +63,16 @@ export function buildRegionWsPath(baseWsPath, regionCode, strictRegion = false, 
 }
 
 function toBase64(str) {
-  if (typeof btoa === 'function') {
-    return btoa(unescape(encodeURIComponent(str)));
-  }
   if (typeof globalThis.Buffer !== 'undefined') {
-    return globalThis.Buffer.from(str).toString('base64');
+    return globalThis.Buffer.from(String(str ?? ''), 'utf8').toString('base64');
+  }
+  if (typeof btoa === 'function') {
+    const bytes = new TextEncoder().encode(String(str ?? ''));
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary);
   }
   return '';
 }
@@ -222,17 +227,25 @@ function resolveCdnProviderConfigs(cfg) {
   const cfHost = sanitizeDomainInput(cfg.host) || cfg.host;
   const cfEndpoints = resolveEndpoints(cfg);
 
-  const txDomain = sanitizeDomainInput(cfg.tencentDomain) || cfHost;
+  const txDomainRaw = sanitizeDomainInput(cfg.tencentDomain);
+  const txDomain = txDomainRaw || cfHost;
   const txParsed = parsePreferred(cfg.tencentPreferredIPs || cfg.tencentPreferred || '');
+  const txConfigured = Boolean(txDomainRaw || txParsed.length);
   const txEndpoints = txParsed.length
     ? txParsed
     : [{ addr: txDomain, port: 443, note: '腾讯云CDN/EdgeOne', tag: 'best' }];
 
-  const aliDomain = sanitizeDomainInput(cfg.aliyunDomain) || cfHost;
+  const aliDomainRaw = sanitizeDomainInput(cfg.aliyunDomain);
+  const aliDomain = aliDomainRaw || cfHost;
   const aliParsed = parsePreferred(cfg.aliyunPreferredIPs || cfg.aliyunPreferred || '');
+  const aliConfigured = Boolean(aliDomainRaw || aliParsed.length);
   const aliEndpoints = aliParsed.length
     ? aliParsed
     : [{ addr: aliDomain, port: 443, note: '阿里云CDN/ESA', tag: 'best' }];
+
+  const cfIsDirect =
+    /^(?:direct|host)$/i.test(String(cfg.preferred || '').trim()) ||
+    Boolean(cfg.autoDirect && !parsePreferred(cfg.preferred).length && !cfg.randomPreferred);
 
   const allDefs = {
     cloudflare: {
@@ -241,6 +254,8 @@ function resolveCdnProviderConfigs(cfg) {
       prefixTag: '',
       host: cfHost,
       endpoints: cfEndpoints,
+      configured: true,
+      isDirect: cfIsDirect,
       omitEarlyData: Boolean(cfg.disableEarlyData),
     },
     tencent: {
@@ -249,6 +264,8 @@ function resolveCdnProviderConfigs(cfg) {
       prefixTag: '腾讯云-',
       host: txDomain,
       endpoints: txEndpoints,
+      configured: txConfigured,
+      isDirect: false,
       omitEarlyData: true,
     },
     aliyun: {
@@ -257,6 +274,8 @@ function resolveCdnProviderConfigs(cfg) {
       prefixTag: '阿里云-',
       host: aliDomain,
       endpoints: aliEndpoints,
+      configured: aliConfigured,
+      isDirect: false,
       omitEarlyData: true,
     },
   };
@@ -345,11 +364,21 @@ export function buildNodes(cfg) {
       const landingTag = exitRaw ? `独立落地:${exitSpec.kind.toUpperCase()}` : p.note;
       const nodeWsPath = makeWsPath(region.code, exitRaw);
 
+      const cdnRole = !prov.configured
+        ? 'unconfigured-fallback'
+        : prov.isDirect
+          ? 'origin-direct'
+          : p.addr !== provHost
+            ? 'cdn-preferred-ip'
+            : 'cdn-domain-direct';
+
       const vlessName = `北极狐-${prov.prefixTag}${indexStr}-${region.flag}${region.name}-${landingTag}`;
       vless.push({
         type: 'vless',
         cdn: prov.provider,
         cdnLabel: prov.label,
+        cdnConfigured: prov.configured,
+        cdnRole,
         sniHost: provHost,
         omitEarlyData: prov.omitEarlyData,
         enableEch: tls && enableEch,
@@ -382,6 +411,8 @@ export function buildNodes(cfg) {
         type: 'ss',
         cdn: prov.provider,
         cdnLabel: prov.label,
+        cdnConfigured: prov.configured,
+        cdnRole,
         sniHost: provHost,
         omitEarlyData: prov.omitEarlyData,
         method: ssMethod,
@@ -488,6 +519,16 @@ export function buildNodes(cfg) {
   }
 
   const empty = [];
+  const cdnSummary = providers.map((prov) => ({
+    provider: prov.provider,
+    label: prov.label,
+    host: prov.host,
+    configured: prov.configured,
+    isDirect: prov.isDirect,
+    omitEarlyData: prov.omitEarlyData,
+    endpointCount: prov.endpoints.length,
+    separatedEdgeCount: prov.endpoints.filter((e) => e.addr && e.addr !== prov.host).length,
+  }));
   return {
     vless,
     vmess: empty,
@@ -499,6 +540,7 @@ export function buildNodes(cfg) {
     hysteria2: empty,
     tuic: empty,
     items: vless,
+    cdnSummary,
   };
 }
 

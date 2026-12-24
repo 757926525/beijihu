@@ -3,6 +3,8 @@
 // transparently reverse-proxied to FAKE_WEBSITE or served a coherent multi-page
 // camouflage site (blog / docs / corporate / nginx) with scrubbed headers.
 
+import { isSafeExternalHttpUrl } from './storage.js';
+
 const SCANNER_UA_RE =
   /sqlmap|nikto|wappalyzer|censys|shodan|masscan|zgrab|nmap|acunetix|nuclei|httpx|gobuster|dirsearch|ffuf|feroxbuster|nessus|openvas|whatweb/i;
 
@@ -99,6 +101,9 @@ export async function camouflage(request, env, url) {
     try {
       const base = target.startsWith('http') ? target : `https://${target}`;
       const upstream = new URL(base);
+      if (!isSafeExternalHttpUrl(upstream.origin)) {
+        throw new Error('Unsafe FAKE_WEBSITE target');
+      }
       const proxied = new URL(url.pathname + url.search, upstream.origin);
       const res = await fetch(proxied.toString(), {
         method: request.method,

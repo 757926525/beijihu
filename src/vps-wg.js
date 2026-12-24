@@ -355,7 +355,11 @@ export async function detectVpsWgCapabilities({
 } = {}) {
   const activePlatform = String(env.DEPLOY_PLATFORM || platform || 'cloudflare').toLowerCase();
   const saved = await loadVpsWgConfig(env);
-  const canHostNode = Boolean(udpRelaySupported) && activePlatform !== 'cloudflare' && activePlatform !== 'vercel';
+  const canHostNode =
+    Boolean(udpRelaySupported) &&
+    activePlatform !== 'cloudflare' &&
+    activePlatform !== 'vercel' &&
+    activePlatform !== 'esa';
 
   let kernel = {
     runtime: canHostNode ? 'node' : activePlatform,
@@ -396,7 +400,9 @@ export async function detectVpsWgCapabilities({
     statusText =
       activePlatform === 'vercel'
         ? '当前为 Vercel Serverless 环境，不支持本机 UDP/WireGuard 服务端，请改用 Docker / cloady.io / VPS 部署，或手动填入外部 VPS 公钥/Endpoint 生成客户端配置。'
-        : '当前为 Cloudflare Workers / Pages 边缘无服务器环境，不允许直接运行本机 WireGuard 服务端或非 53 UDP 中继。请使用 Docker / cloady.io / VPS 部署启用一键注册，或使用上方 WARP 注册。';
+        : activePlatform === 'esa'
+          ? '当前为阿里云 ESA 边缘函数环境，不支持本机 UDP/WireGuard 服务端或原始 TCP 代理出站；可用于面板、订阅、诊断与多云存储管理，实际代理请使用 Cloudflare Workers/Pages 或 Docker/VPS。'
+          : '当前为 Cloudflare Workers / Pages 边缘无服务器环境，不允许直接运行本机 WireGuard 服务端或非 53 UDP 中继。请使用 Docker / cloady.io / VPS 部署启用一键注册，或使用上方 WARP 注册。';
   } else if (kernel.wgInterfaceUp) {
     mode = 'kernel';
     statusText = `✅ 宿主机内核接口 ${kernel.iface} 已运行（端口 ${effectivePort}），点击一键注册将实时下发客户端密钥并写入内核 Peer 白名单。`;

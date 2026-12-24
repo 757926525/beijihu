@@ -52,7 +52,17 @@ import {
   clearWarpHistory,
   syncWarpHistory,
   sanitizeDomainInput,
+  loadVpsWgState,
+  saveVpsWgState,
 } from './regions.js';
+import {
+  buildStorageSnapshot,
+  getStorageBackendLabel,
+  hasPersistentStorage,
+  listR2Backups,
+  restoreBackupFromR2,
+  saveBackupToR2,
+} from './storage.js';
 import { loginPage, panelPage } from './html.js';
 import {
   generateWarpNode,
@@ -175,20 +185,115 @@ export function resolveEffectiveTlsContext({ request, url, runtimeSettings = {},
   };
 }
 
+export function detectCdnRequestContext(request) {
+  const headers = request?.headers;
+  if (!headers || typeof headers.get !== 'function') {
+    return {
+      viaCdn: false,
+      viaCloudflare: false,
+      provider: 'direct',
+      label: '直连源站（未检测到 CDN 回源头）',
+      pop: '',
+      clientIpHeader: '',
+      traceHeader: '',
+    };
+  }
+  const cfRay = headers.get('cf-ray') || '';
+  const cfVisitor = headers.get('cf-visitor') || '';
+  const cfIp = headers.get('cf-connecting-ip') || '';
+  if (cfRay || cfVisitor || cfIp) {
+    const pop = cfRay.includes('-') ? cfRay.split('-').pop().trim() : '';
+    return {
+      viaCdn: true,
+      viaCloudflare: true,
+      provider: 'cloudflare',
+      label: pop ? `Cloudflare CDN（边缘 POP: ${pop}）` : 'Cloudflare CDN',
+      pop,
+      clientIpHeader: cfIp ? 'cf-connecting-ip' : '',
+      traceHeader: cfRay ? `cf-ray: ${cfRay}` : 'cf-visitor',
+    };
+  }
+
+  const eoIp = headers.get('eo-connecting-ip') || '';
+  const eoHost = headers.get('eo-pages-host') || '';
+  const txLog = headers.get('x-nws-log-uuid') || headers.get('eo-log-uuid') || '';
+  if (eoIp || eoHost || txLog) {
+    return {
+      viaCdn: true,
+      viaCloudflare: false,
+      provider: 'tencent',
+      label: '腾讯云 CDN / EdgeOne',
+      pop: '',
+      clientIpHeader: eoIp ? 'eo-connecting-ip' : '',
+      traceHeader: txLog ? `log-uuid: ${txLog.slice(0, 24)}` : 'eo-pages-host',
+    };
+  }
+
+  const aliIp = headers.get('ali-cdn-real-ip') || '';
+  const eagleId = headers.get('eagleid') || '';
+  const aliSave = headers.get('ali-swift-global-savetime') || '';
+  if (aliIp || eagleId || aliSave) {
+    return {
+      viaCdn: true,
+      viaCloudflare: false,
+      provider: 'aliyun',
+      label: '阿里云 CDN / DCDN / ESA',
+      pop: '',
+      clientIpHeader: aliIp ? 'ali-cdn-real-ip' : '',
+      traceHeader: eagleId ? `eagleid: ${eagleId.slice(0, 24)}` : 'ali-swift',
+    };
+  }
+
+  const cdnLoop = headers.get('cdn-loop') || '';
+  const xRealIp = headers.get('x-real-ip') || '';
+  const xForwardedFor = headers.get('x-forwarded-for') || '';
+  if (cdnLoop || xRealIp || xForwardedFor) {
+    return {
+      viaCdn: Boolean(cdnLoop),
+      viaCloudflare: false,
+      provider: cdnLoop ? 'generic-cdn' : 'reverse-proxy',
+      label: cdnLoop ? `CDN / 反代链路 (${cdnLoop.slice(0, 32)})` : '前置反向代理（Nginx / Caddy / PaaS）',
+      pop: '',
+      clientIpHeader: xRealIp ? 'x-real-ip' : xForwardedFor ? 'x-forwarded-for' : '',
+      traceHeader: cdnLoop ? `cdn-loop: ${cdnLoop.slice(0, 32)}` : 'x-forwarded-for',
+    };
+  }
+
+  return {
+    viaCdn: false,
+    viaCloudflare: false,
+    provider: 'direct',
+    label: '直连源站（未检测到 CDN 回源头）',
+    pop: '',
+    clientIpHeader: '',
+    traceHeader: '',
+  };
+}
+
 function json(data, init = {}) {
-  return new Response(JSON.stringify(data), {
-    headers: {
-      'content-type': 'application/json;charset=utf-8',
-      'x-robots-tag': 'noindex, nofollow',
-    },
-    ...init,
+  const { headers: extraHeaders, ...rest } = init;
+  const headers = new Headers({
+    'content-type': 'application/json;charset=utf-8',
+    'cache-control': 'no-store, no-cache, must-revalidate',
+    'cdn-cache-control': 'no-store',
+    pragma: 'no-cache',
+    'x-accel-buffering': 'no',
+    'x-robots-tag': 'noindex, nofollow',
   });
+  if (extraHeaders) {
+    for (const [k, v] of new Headers(extraHeaders)) headers.set(k, v);
+  }
+  return new Response(JSON.stringify(data), { headers, ...rest });
 }
 
 function html(body, init = {}) {
   const { headers: extraHeaders, ...rest } = init;
   const headers = new Headers({
     'content-type': 'text/html;charset=utf-8',
+    'cache-control': 'no-store, no-cache, must-revalidate',
+    'cdn-cache-control': 'no-store',
+    pragma: 'no-cache',
+    'x-accel-buffering': 'no',
     'x-robots-tag': 'noindex, nofollow',
   });
   if (extraHeaders) {
@@ -198,9 +303,7 @@ function html(body, init = {}) {
 }
 
 function passwordBackendLabel(env) {
-  if (env.DB) return 'D1 数据库';
-  if (env.KV) return 'KV 存储';
-  return '环境变量 (PASSWORD)';
+  return getStorageBackendLabel(env);
 }
 
 function hasValidOrigin(request) {
@@ -227,12 +330,12 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
     // Container / PaaS healthcheck (must return 200 OK even before UUID/PASSWORD are set)
     if (url.pathname === '/healthz' && (request.method === 'GET' || request.method === 'HEAD')) {
       const configuredUuid = Boolean(env.UUID && isValidUUID(env.UUID));
-      const configuredPass = Boolean(env.PASSWORD || env.DB || env.KV);
+      const configuredPass = Boolean(env.PASSWORD || hasPersistentStorage(env));
       return json({
         ok: true,
         platform: activePlatform,
         configured: configuredUuid && configuredPass,
-        tcpSupported: activePlatform !== 'vercel',
+        tcpSupported: activePlatform !== 'vercel' && activePlatform !== 'esa',
         udpRelaySupported: Boolean(udpConnect),
         timestamp: new Date().toISOString(),
       });
@@ -242,7 +345,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
     if (!userID) {
       return new Response('配置错误：请在部署平台设置 UUID（标准 UUIDv4）和 PASSWORD。', { status: 503 });
     }
-    if (!env.PASSWORD && !env.DB && !env.KV) {
+    if (!env.PASSWORD && !hasPersistentStorage(env)) {
       return new Response('配置错误：请在部署平台设置 PASSWORD。', { status: 503 });
     }
 
@@ -324,7 +427,8 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
       const resolvedWsPath = wsPath
         ? (runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath))
         : '';
-      const viaCloudflare = Boolean(request.headers.get('cf-ray') || request.headers.get('cf-visitor'));
+      const cdnContext = detectCdnRequestContext(request);
+      const viaCloudflare = cdnContext.viaCloudflare;
       const effectivePreferred =
         !runtimeSettings.preferredIPs &&
         !randomPreferred &&
@@ -366,6 +470,9 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
         headers: {
           'content-type': 'text/plain;charset=utf-8',
           'cache-control': 'no-store',
+          'cdn-cache-control': 'no-store',
+          pragma: 'no-cache',
+          'x-accel-buffering': 'no',
           'profile-update-interval': '6',
           'subscription-userinfo': 'upload=0; download=0; total=0',
           'x-robots-tag': 'noindex, nofollow',
@@ -478,7 +585,8 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
         const resolvedWsPath = wsPath
           ? (runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath))
           : '';
-        const viaCloudflare = Boolean(request.headers.get('cf-ray') || request.headers.get('cf-visitor'));
+        const cdnContext = detectCdnRequestContext(request);
+        const viaCloudflare = cdnContext.viaCloudflare;
         const autoDirectApplied = Boolean(
           !runtimeSettings.preferredIPs &&
             !runtimeSettings.randomPreferred &&
@@ -516,9 +624,10 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
         return json({
           ...nodesData,
           platform: activePlatform,
-          tcpSupported: activePlatform !== 'vercel',
+          tcpSupported: activePlatform !== 'vercel' && activePlatform !== 'esa',
           udpRelaySupported: Boolean(udpConnect),
           viaCloudflare,
+          cdnContext,
           autoDirectApplied,
           host,
           cdn,
@@ -547,6 +656,110 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
       if (route === '/api/storage-health') {
         const storageHealth = await checkStorageHealth(env, activePlatform);
         return json({ ok: true, ...storageHealth });
+      }
+
+      if (route === '/api/storage-backup') {
+        const buildCurrentSnapshot = async () => {
+          const [curSettings, curExits, curWarp, curWg] = await Promise.all([
+            loadRuntimeSettings(env),
+            loadRegionExits(env),
+            loadWarpHistory(env),
+            loadVpsWgState(env),
+          ]);
+          return buildStorageSnapshot({
+            runtimeSettings: curSettings,
+            regionExits: curExits,
+            warpHistory: curWarp.items,
+            vpsWgState: curWg.state,
+          });
+        };
+
+        const applySnapshot = async (snapshot) => {
+          if (!snapshot || typeof snapshot !== 'object') {
+            return json({ ok: false, error: '备份内容格式无效' }, { status: 400 });
+          }
+          const restored = [];
+          if (snapshot.runtimeSettings && typeof snapshot.runtimeSettings === 'object') {
+            await saveRuntimeSettings(env, snapshot.runtimeSettings);
+            restored.push('运行配置');
+          }
+          if (snapshot.regionExits && typeof snapshot.regionExits === 'object') {
+            await saveRegionExits(env, snapshot.regionExits);
+            restored.push('地区落地 IP');
+          }
+          if (Array.isArray(snapshot.warpHistory) && snapshot.warpHistory.length) {
+            await syncWarpHistory(env, snapshot.warpHistory);
+            restored.push('WARP 历史');
+          }
+          if (snapshot.vpsWgState && typeof snapshot.vpsWgState === 'object') {
+            await saveVpsWgState(env, snapshot.vpsWgState);
+            restored.push('VPS WG 状态');
+          }
+          return json({
+            ok: true,
+            restored,
+            backend: getStorageBackendLabel(env),
+          });
+        };
+
+        if (request.method === 'GET') {
+          if (url.searchParams.get('mode') === 'r2') {
+            try {
+              const backups = await listR2Backups(env);
+              return json({ ok: true, backups });
+            } catch (err) {
+              return json({ ok: false, error: String(err?.message || err) }, { status: 400 });
+            }
+          }
+          const snapshot = await buildCurrentSnapshot();
+          return new Response(JSON.stringify(snapshot, null, 2), {
+            headers: {
+              'content-type': 'application/json;charset=utf-8',
+              'content-disposition': `attachment; filename="beijihu-backup-${new Date().toISOString().slice(0, 10)}.json"`,
+              'cache-control': 'no-store',
+              'x-robots-tag': 'noindex, nofollow',
+            },
+          });
+        }
+
+        if (request.method === 'POST') {
+          const body = await request.json().catch(() => ({}));
+          const action = String(body?.action || '').trim().toLowerCase();
+          if (action === 'save-r2') {
+            try {
+              const snapshot = await buildCurrentSnapshot();
+              const saved = await saveBackupToR2(env, snapshot);
+              const backups = await listR2Backups(env);
+              return json({ ok: true, saved, backups });
+            } catch (err) {
+              return json({ ok: false, error: String(err?.message || err) }, { status: 400 });
+            }
+          }
+          if (action === 'list-r2') {
+            try {
+              const backups = await listR2Backups(env);
+              return json({ ok: true, backups });
+            } catch (err) {
+              return json({ ok: false, error: String(err?.message || err) }, { status: 400 });
+            }
+          }
+          if (action === 'restore-r2') {
+            try {
+              const { key, snapshot } = await restoreBackupFromR2(env, body?.key || '');
+              const res = await applySnapshot(snapshot);
+              const payload = await res.json();
+              return json({ ...payload, key }, { status: res.status });
+            } catch (err) {
+              return json({ ok: false, error: String(err?.message || err) }, { status: 400 });
+            }
+          }
+          if (action === 'import') {
+            return applySnapshot(body?.snapshot);
+          }
+          return json({ ok: false, error: '未知备份操作' }, { status: 400 });
+        }
+
+        return json({ ok: false, error: 'Method not allowed' }, { status: 405 });
       }
 
       if (route === '/api/settings') {
@@ -588,6 +801,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
           },
           tlsDiagnostics: tlsCtx,
           routeDiagnostics,
+          cdnContext: detectCdnRequestContext(request),
         });
       }
 
@@ -857,7 +1071,12 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
           const resolvedEndpoint =
             explicitEndpoint || (cleanEndpointHost ? `${cleanEndpointHost}:${parsedPort || 51820}` : undefined);
 
-          if (!udpRelaySupported || activePlatform === 'cloudflare' || activePlatform === 'vercel') {
+          if (
+            !udpRelaySupported ||
+            activePlatform === 'cloudflare' ||
+            activePlatform === 'vercel' ||
+            activePlatform === 'esa'
+          ) {
             return json(
               {
                 ok: false,
@@ -865,7 +1084,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
                 supported: false,
                 udpRelaySupported: false,
                 error:
-                  '当前运行平台不支持出站 UDP（如 Cloudflare Workers/Pages 或 Vercel Serverless），无法在此一键注册 VPS WireGuard 节点；请部署在独立 VPS、Docker 或支持原生 UDP 的容器平台。',
+                  '当前运行平台不支持出站 UDP（如 Cloudflare Workers/Pages、Vercel Serverless 或阿里云 ESA 边缘函数），无法在此一键注册 VPS WireGuard 节点；请部署在独立 VPS、Docker 或支持原生 UDP 的容器平台。',
               },
               { status: 400 },
             );
@@ -990,7 +1209,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
         if (!password) return json({ error: '密码不能为空' }, { status: 400 });
         const backend = await savePassword(env, password);
         if (!backend) {
-          return json({ error: '当前未绑定 D1/KV，无法在线修改；请改用 PASSWORD 环境变量' }, { status: 400 });
+          return json({ error: '当前未绑定 D1/KV/R2 或外部 REST KV，无法在线修改；请改用 PASSWORD 环境变量' }, { status: 400 });
         }
         return json({ ok: true, backend });
       }
@@ -1018,9 +1237,10 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
             storageHealth,
             tlsDiagnostics: tlsCtx,
             routeDiagnostics,
+            cdnContext: detectCdnRequestContext(request),
             serverEpochMs: Date.now(),
             platform: activePlatform,
-            tcpSupported: activePlatform !== 'vercel',
+            tcpSupported: activePlatform !== 'vercel' && activePlatform !== 'esa',
             udpRelaySupported: Boolean(udpConnect),
             antiDetection: {
               adminPathSet: Boolean(base),

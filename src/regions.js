@@ -1,7 +1,8 @@
 // Multi-region landing IP registry, network-aware Cloudflare preferred IP pools,
-// runtime settings, and persistence (D1 -> KV -> in-memory fallback).
+// runtime settings, and persistence (D1 -> KV -> Upstash Redis REST -> External REST KV -> R2/BUCKET -> memory).
 
 import { maskUpstreamProxy, parseProxyList, parseUpstreamProxy, normalizeNat64Prefix } from './vless-core.js';
+import { checkAllStorageHealth, storageGet, storagePut } from './storage.js';
 
 export const POPULAR_REGIONS = [
   { code: 'US', flag: '🇺🇸', name: '美国', en: 'United States', tier: 'core' },
@@ -318,22 +319,12 @@ export async function loadRegionExits(env = {}) {
   }
 
   let persisted = null;
-  if (env.DB && typeof env.DB.prepare === 'function') {
+  const stored = await storageGet(env, 'region_exits');
+  if (stored.found && stored.value) {
     try {
-      const row = await env.DB.prepare('SELECT value FROM settings WHERE key = ?')
-        .bind('region_exits')
-        .first();
-      if (row && row.value) persisted = JSON.parse(String(row.value));
+      persisted = JSON.parse(stored.value);
     } catch {
-      // table may not exist yet
-    }
-  }
-  if (!persisted && env.KV && typeof env.KV.get === 'function') {
-    try {
-      const raw = await env.KV.get('region_exits');
-      if (raw) persisted = JSON.parse(raw);
-    } catch {
-      // ignore
+      persisted = null;
     }
   }
   if (!persisted && memoryRegionExits.size > 0) {
@@ -371,32 +362,12 @@ export async function saveRegionExits(env = {}, updates = {}) {
   }
 
   const serialized = JSON.stringify(next);
-  if (env.DB && typeof env.DB.prepare === 'function') {
-    try {
-      await env.DB.prepare(
-        'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)',
-      ).run();
-      await env.DB.prepare(
-        'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
-      )
-        .bind('region_exits', serialized)
-        .run();
-      return { backend: 'D1', exits: next };
-    } catch {
-      // fall through
-    }
+  const putRes = await storagePut(env, 'region_exits', serialized);
+  if (putRes.backend) {
+    return { backend: putRes.backend, exits: next };
   }
 
-  if (env.KV && typeof env.KV.put === 'function') {
-    try {
-      await env.KV.put('region_exits', serialized);
-      return { backend: 'KV', exits: next };
-    } catch {
-      // fall through
-    }
-  }
-
-  return { backend: '内存会话 (绑定 D1/KV 可永久保存)', exits: next };
+  return { backend: '内存会话 (绑定 KV/D1/R2 或配置 Upstash 可永久保存)', exits: next };
 }
 
 /**
@@ -585,22 +556,12 @@ export async function loadRuntimeSettings(env = {}) {
   };
 
   let persisted = null;
-  if (env.DB && typeof env.DB.prepare === 'function') {
+  const stored = await storageGet(env, 'runtime_settings');
+  if (stored.found && stored.value) {
     try {
-      const row = await env.DB.prepare('SELECT value FROM settings WHERE key = ?')
-        .bind('runtime_settings')
-        .first();
-      if (row && row.value) persisted = JSON.parse(String(row.value));
+      persisted = JSON.parse(stored.value);
     } catch {
-      // ignore
-    }
-  }
-  if (!persisted && env.KV && typeof env.KV.get === 'function') {
-    try {
-      const raw = await env.KV.get('runtime_settings');
-      if (raw) persisted = JSON.parse(raw);
-    } catch {
-      // ignore
+      persisted = null;
     }
   }
   if (!persisted && Object.keys(memoryRuntimeSettings).length > 0) {
@@ -665,32 +626,12 @@ export async function saveRuntimeSettings(env = {}, updates = {}) {
   }
 
   const serialized = JSON.stringify(next);
-  if (env.DB && typeof env.DB.prepare === 'function') {
-    try {
-      await env.DB.prepare(
-        'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)',
-      ).run();
-      await env.DB.prepare(
-        'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
-      )
-        .bind('runtime_settings', serialized)
-        .run();
-      return { backend: 'D1', settings: next };
-    } catch {
-      // fall through
-    }
+  const putRes = await storagePut(env, 'runtime_settings', serialized);
+  if (putRes.backend) {
+    return { backend: putRes.backend, settings: next };
   }
 
-  if (env.KV && typeof env.KV.put === 'function') {
-    try {
-      await env.KV.put('runtime_settings', serialized);
-      return { backend: 'KV', settings: next };
-    } catch {
-      // fall through
-    }
-  }
-
-  return { backend: '内存会话 (绑定 KV/D1 可永久保存)', settings: next };
+  return { backend: '内存会话 (绑定 KV/D1/R2 或配置 Upstash 可永久保存)', settings: next };
 }
 
 const MAX_WARP_HISTORY = 30;
@@ -791,61 +732,29 @@ async function persistWarpHistory(env = {}, items = []) {
   memoryWarpHistory = clean;
   const serialized = JSON.stringify(clean);
 
-  if (env.DB && typeof env.DB.prepare === 'function') {
-    try {
-      await env.DB.prepare(
-        'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)',
-      ).run();
-      await env.DB.prepare(
-        'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
-      )
-        .bind('warp_history', serialized)
-        .run();
-      return { backend: 'D1', persistent: true, items: clean };
-    } catch {
-      // fall through
-    }
+  const putRes = await storagePut(env, 'warp_history', serialized);
+  if (putRes.backend) {
+    return { backend: putRes.backend, persistent: true, items: clean };
   }
 
-  if (env.KV && typeof env.KV.put === 'function') {
-    try {
-      await env.KV.put('warp_history', serialized);
-      return { backend: 'KV', persistent: true, items: clean };
-    } catch {
-      // fall through
-    }
-  }
-
-  return { backend: '内存会话 (未绑定 KV/D1，仅当前会话与本地缓存)', persistent: false, items: clean };
+  return { backend: '内存会话 (未绑定 KV/D1/R2，仅当前会话与本地缓存)', persistent: false, items: clean };
 }
 
 export async function loadWarpHistory(env = {}) {
   let rawList = null;
-  let backend = '内存会话 (未绑定 KV/D1)';
+  let backend = '内存会话 (未绑定 KV/D1/R2)';
   let persistent = false;
 
-  if (env.DB && typeof env.DB.prepare === 'function') {
-    try {
-      const row = await env.DB.prepare('SELECT value FROM settings WHERE key = ?')
-        .bind('warp_history')
-        .first();
-      backend = 'D1';
-      persistent = true;
-      if (row && row.value) rawList = JSON.parse(String(row.value));
-    } catch {
-      // ignore if settings table doesn't exist yet
-    }
-  }
-  if (!rawList && env.KV && typeof env.KV.get === 'function') {
-    try {
-      const raw = await env.KV.get('warp_history');
-      if (!persistent) {
-        backend = 'KV';
-        persistent = true;
+  const stored = await storageGet(env, 'warp_history');
+  if (stored.persistent) {
+    backend = stored.backend || backend;
+    persistent = true;
+    if (stored.found && stored.value) {
+      try {
+        rawList = JSON.parse(stored.value);
+      } catch {
+        rawList = null;
       }
-      if (raw) rawList = JSON.parse(raw);
-    } catch {
-      // ignore
     }
   }
   if (!persistent && !rawList && memoryWarpHistory.length > 0) {
@@ -942,31 +851,19 @@ function normalizeVpsWgState(raw = {}, env = {}) {
 
 export async function loadVpsWgState(env = {}) {
   let rawState = null;
-  let backend = '内存会话 (未绑定 KV/D1)';
+  let backend = '内存会话 (未绑定 KV/D1/R2)';
   let persistent = false;
 
-  if (env.DB && typeof env.DB.prepare === 'function') {
-    try {
-      const row = await env.DB.prepare('SELECT value FROM settings WHERE key = ?')
-        .bind('vps_wg_state')
-        .first();
-      backend = 'D1';
-      persistent = true;
-      if (row && row.value) rawState = JSON.parse(String(row.value));
-    } catch {
-      // ignore if settings table not initialized yet
-    }
-  }
-  if (!rawState && env.KV && typeof env.KV.get === 'function') {
-    try {
-      const raw = await env.KV.get('vps_wg_state');
-      if (!persistent) {
-        backend = 'KV';
-        persistent = true;
+  const stored = await storageGet(env, 'vps_wg_state');
+  if (stored.persistent) {
+    backend = stored.backend || backend;
+    persistent = true;
+    if (stored.found && stored.value) {
+      try {
+        rawState = JSON.parse(stored.value);
+      } catch {
+        rawState = null;
       }
-      if (raw) rawState = JSON.parse(raw);
-    } catch {
-      // ignore
     }
   }
   if (!persistent && !rawState && memoryVpsWgState) {
@@ -985,30 +882,12 @@ export async function saveVpsWgState(env = {}, nextState = {}) {
   memoryVpsWgState = clean;
   const serialized = JSON.stringify(clean);
 
-  if (env.DB && typeof env.DB.prepare === 'function') {
-    try {
-      await env.DB.prepare('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)').run();
-      await env.DB.prepare(
-        'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
-      )
-        .bind('vps_wg_state', serialized)
-        .run();
-      return { backend: 'D1', persistent: true, state: clean };
-    } catch {
-      // fall through
-    }
+  const putRes = await storagePut(env, 'vps_wg_state', serialized);
+  if (putRes.backend) {
+    return { backend: putRes.backend, persistent: true, state: clean };
   }
 
-  if (env.KV && typeof env.KV.put === 'function') {
-    try {
-      await env.KV.put('vps_wg_state', serialized);
-      return { backend: 'KV', persistent: true, state: clean };
-    } catch {
-      // fall through
-    }
-  }
-
-  return { backend: '内存会话 (绑定 KV/Docker /data 卷可永久保存)', persistent: false, state: clean };
+  return { backend: '内存会话 (绑定 KV/R2/Docker /data 卷可永久保存)', persistent: false, state: clean };
 }
 
 export async function resetVpsWgState(env = {}) {
@@ -1017,87 +896,8 @@ export async function resetVpsWgState(env = {}) {
 }
 
 /**
- * Perform real, live connection probes against KV and D1 database bindings.
+ * Perform real, live connection probes against KV, D1, R2/Bucket, Upstash Redis REST, and External HTTP KV.
  */
 export async function checkStorageHealth(env = {}, platform = 'cloudflare') {
-  const isDiskKv = Boolean(env.KV_FILE || env.DATA_DIR || platform === 'docker');
-
-  const checkKv = async () => {
-    if (!env.KV || typeof env.KV.get !== 'function') {
-      return {
-        bound: false,
-        ok: false,
-        state: 'unbound',
-        kind: isDiskKv ? '磁盘 KV' : 'KV 存储',
-        latencyMs: null,
-        label: '未绑定（使用环境变量/内存）',
-      };
-    }
-    const startedAt = Date.now();
-    try {
-      await env.KV.get('__health_check__');
-      const latencyMs = Math.max(0, Date.now() - startedAt);
-      return {
-        bound: true,
-        ok: true,
-        state: 'connected',
-        kind: isDiskKv ? '磁盘 KV' : 'KV 存储',
-        latencyMs,
-        label: `${isDiskKv ? '磁盘 KV' : 'KV'} 已连接 (${latencyMs}ms)`,
-      };
-    } catch (err) {
-      return {
-        bound: true,
-        ok: false,
-        state: 'error',
-        kind: isDiskKv ? '磁盘 KV' : 'KV 存储',
-        latencyMs: Math.max(0, Date.now() - startedAt),
-        error: String(err?.message || err),
-        label: `KV 连接异常: ${String(err?.message || err).slice(0, 60)}`,
-      };
-    }
-  };
-
-  const checkDb = async () => {
-    if (!env.DB || typeof env.DB.prepare !== 'function') {
-      return {
-        bound: false,
-        ok: false,
-        state: 'unbound',
-        kind: 'D1 数据库',
-        latencyMs: null,
-        label: '未绑定（可选）',
-      };
-    }
-    const startedAt = Date.now();
-    try {
-      await env.DB.prepare('SELECT 1 AS ok').first();
-      const latencyMs = Math.max(0, Date.now() - startedAt);
-      return {
-        bound: true,
-        ok: true,
-        state: 'connected',
-        kind: 'D1 数据库',
-        latencyMs,
-        label: `D1 数据库已连接 (${latencyMs}ms)`,
-      };
-    } catch (err) {
-      return {
-        bound: true,
-        ok: false,
-        state: 'error',
-        kind: 'D1 数据库',
-        latencyMs: Math.max(0, Date.now() - startedAt),
-        error: String(err?.message || err),
-        label: `数据库连接异常: ${String(err?.message || err).slice(0, 60)}`,
-      };
-    }
-  };
-
-  const [kv, db] = await Promise.all([checkKv(), checkDb()]);
-  return {
-    kv,
-    db,
-    checkedAt: new Date().toISOString(),
-  };
+  return checkAllStorageHealth(env, platform);
 }
