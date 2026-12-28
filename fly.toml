@@ -1,10 +1,10 @@
-# fly.toml app configuration file generated for beijihu on 2026-12-06T05:38:09Z
+# fly.toml app configuration file generated for beijihu-uo-cyq on 2026-12-28T19:09:21Z
 #
 # See https://docs.fly.io/reference/configuration for information about how to use this file.
 #
 
-app = 'beijihu'
-primary_region = 'iad'
+app = 'beijihu-uo-cyq'
+primary_region = 'sjc'
 
 [build]
   dockerfile = 'Dockerfile'
@@ -35,6 +35,6 @@ primary_region = 'iad'
     path = '/healthz'
 
 [[vm]]
-  memory = '1gb'
+  memory = '512mb'
   cpu_kind = 'shared'
   cpus = 1
